@@ -1,0 +1,31 @@
+[package]
+name = "bhav-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bhav"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["form", "json"] }
+async-stream = "0.3"
+bhav-data = { path = "../bhav-data" }
+bhav-engine = { path = "../bhav-engine" }
+bhav-output = { path = "../bhav-output" }
+chrono.workspace = true
+chrono-tz.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal", "fs"] }
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

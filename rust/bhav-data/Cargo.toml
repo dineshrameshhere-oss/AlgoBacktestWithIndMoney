@@ -1,0 +1,28 @@
+[package]
+name = "bhav-data"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["delta-cache"]
+delta-cache = ["dep:deltalake", "dep:url"]
+
+[dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+async-stream = "0.3"
+futures-core = "0.3"
+futures-util = "0.3"
+csv = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "native-tls"] }
+deltalake = { version = "=1.1.2", default-features = false, features = ["native-tls"], optional = true }
+url = { version = "2", optional = true }
+
+[dev-dependencies]
+axum = "0.8"

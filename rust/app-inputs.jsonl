@@ -1,0 +1,3 @@
+{"name":"cli-help","args":["--help"]}
+{"name":"run-help","args":["run","--help"]}
+{"name":"generate-help","args":["generate","--help"]}

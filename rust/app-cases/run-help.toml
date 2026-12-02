@@ -1,0 +1,4 @@
+bin.name = "bhav"
+args = ["run", "--help"]
+status.code = 1
+fs.sandbox = true

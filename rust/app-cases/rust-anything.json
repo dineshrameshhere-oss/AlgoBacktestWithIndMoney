@@ -1,0 +1,15 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "bhav",
+  "run": [
+    ".venv\\Scripts\\python.exe",
+    "-m",
+    "bhav.cli"
+  ],
+  "timeout_secs": 30,
+  "recorded": [
+    "cli-help",
+    "run-help",
+    "generate-help"
+  ]
+}

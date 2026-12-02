@@ -1,0 +1,17 @@
+{
+  "schema": "rust-anything-cases/1",
+  "cases": {
+    "cli-help": {
+      "digest": "793faf982cd31a81a3d657ba2e104e8180c73c830095dad09fc8ad11b2fa8401",
+      "wild": []
+    },
+    "generate-help": {
+      "digest": "c360e7e4005c7bbca2e0a9a36178255e9643ee1dc9e1d5fa407a7e56eaded6c1",
+      "wild": []
+    },
+    "run-help": {
+      "digest": "2b242657c1d5f4aae113ee7e4b375cf7b8b8415cf59a4f7c5cee55aeb56fbc8f",
+      "wild": []
+    }
+  }
+}

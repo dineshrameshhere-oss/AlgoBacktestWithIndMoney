@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Backtester
+runs/
+cache/
+strategies/
+.backtester/
+.bhav/
+
+# Node
+node_modules/
+.next/
+.turbo/
+out/
+dist/
+*.log
+*.tsbuildinfo
+
+# Editor
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.local
+.env.*.local
+
+# Rust build output
+/rust/target/

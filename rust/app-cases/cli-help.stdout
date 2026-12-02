@@ -1,0 +1,19 @@
+                                                                               
+ Usage: python -m bhav.cli [OPTIONS] COMMAND [ARGS]...                         
+                                                                               
+ Bhav: NSE options backtester                                                  
+                                                                               
+┌─ Options ───────────────────────────────────────────────────────────────────┐
+│ --install-completion        <bool>  Install completion for the current      │
+│                                     shell.                                  │
+│ --show-completion           <bool>  Show completion for the current shell,  │
+│                                     to copy it or customize the             │
+│                                     installation.                           │
+│ --help                      <bool>  Show this message and exit.             │
+└─────────────────────────────────────────────────────────────────────────────┘
+┌─ Commands ──────────────────────────────────────────────────────────────────┐
+│ run       Run a backtest and write results to `runs/<run_id>/`.             │
+│ generate  Generate a strategy file from a description using the local       │
+│           `claude` CLI.                                                     │
+└─────────────────────────────────────────────────────────────────────────────┘
+

@@ -1,0 +1,109 @@
+┌───────────────────── Traceback (most recent call last) ─────────────────────┐
+│ in _run_module_as_main:198                                                  │
+│ in _run_code:88                                                             │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\bhav\cli.py:269 in  │
+│ <module>                                                                    │
+│                                                                             │
+│   266                                                                       │
+│   267                                                                       │
+│   268 if __name__ == "__main__":                                            │
+│ > 269 │   app()                                                             │
+│   270                                                                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\main.py:1143 in __call__                                         │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\main.py:1126 in __call__                                         │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_click\core.py:809 in __call__                                   │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\core.py:1305 in main                                             │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\core.py:331 in _main                                             │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_click\core.py:715 in make_context                               │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\core.py:1189 in parse_args                                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_click\core.py:726 in parse_args                                 │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_click\core.py:1000 in handle_parse_result                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\core.py:109 in process_value                                     │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\core.py:103 in get_runtime_param                                 │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_coercion.py:236 in build_runtime_param                          │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\typer\_adapters.py:10 in <module>                                      │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\pydantic\__init__.py:5 in <module>                                     │
+│                                                                             │
+│     2 from typing import TYPE_CHECKING                                      │
+│     3 from warnings import warn                                             │
+│     4                                                                       │
+│ >   5 from ._migration import getattr_migration                             │
+│     6 from .version import VERSION, _ensure_pydantic_core_version           │
+│     7                                                                       │
+│     8 _ensure_pydantic_core_version()                                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\pydantic\_migration.py:5 in <module>                                   │
+│                                                                             │
+│     2 from collections.abc import Callable                                  │
+│     3 from typing import Any                                                │
+│     4                                                                       │
+│ >   5 from pydantic.warnings import PydanticDeprecatedSince20               │
+│     6                                                                       │
+│     7 from .version import version_short                                    │
+│     8                                                                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\pydantic\warnings.py:5 in <module>                                     │
+│                                                                             │
+│     2                                                                       │
+│     3 from __future__ import annotations as _annotations                    │
+│     4                                                                       │
+│ >   5 from .version import version_short                                    │
+│     6                                                                       │
+│     7 __all__ = (                                                           │
+│     8 │   'PydanticDeprecatedSince20',                                      │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\pydantic\version.py:7 in <module>                                      │
+│                                                                             │
+│     4                                                                       │
+│     5 import sys                                                            │
+│     6                                                                       │
+│ >   7 from pydantic_core import __version__ as __pydantic_core_version__    │
+│     8                                                                       │
+│     9 __all__ = 'VERSION', 'version_info'                                   │
+│    10                                                                       │
+│                                                                             │
+│ C:\Users\HP\Documents\Codex\2026-12-02\ma\bhav-indmoney\.venv\Lib\site-pack │
+│ ages\pydantic_core\__init__.py:8 in <module>                                │
+│                                                                             │
+│     5                                                                       │
+│     6 from typing_extensions import Sentinel                                │
+│     7                                                                       │
+│ >   8 from ._pydantic_core import (                                         │
+│     9 │   ArgsKwargs,                                                       │
+│    10 │   MultiHostUrl,                                                     │
+│    11 │   PydanticCustomError,                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+ImportError: cannot import name 'ArgsKwargs' from 
+'pydantic_core._pydantic_core' (unknown location)
