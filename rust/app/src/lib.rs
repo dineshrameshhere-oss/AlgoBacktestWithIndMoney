@@ -5442,6 +5442,7 @@ mod tests {
             intent: OptionIntent::Close {
                 instrument_key: "NSE_OPTION|NIFTY 25APR2025 24500 CE".to_owned(),
                 reason: "sl".to_owned(),
+                tags: BTreeMap::new(),
             },
         });
         assert_eq!(

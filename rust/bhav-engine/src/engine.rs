@@ -75,6 +75,8 @@ pub enum OptionIntent {
     Close {
         instrument_key: String,
         reason: String,
+        /// Extra diagnostic tags merged into the position before it is closed.
+        tags: BTreeMap<String, serde_json::Value>,
     },
 }
 
@@ -148,6 +150,7 @@ impl StrategyContext<'_> {
             self.option_intents.push(OptionIntent::Close {
                 instrument_key: instrument.to_owned(),
                 reason: reason.to_owned(),
+                tags: BTreeMap::new(),
             });
             return;
         }
@@ -161,6 +164,29 @@ impl StrategyContext<'_> {
                 None,
             );
         }
+    }
+
+    /// Close an option position, merging extra diagnostic tags into the closed trade.
+    pub fn close_option_tagged(
+        &mut self,
+        instrument: &str,
+        reason: &str,
+        tags: BTreeMap<String, serde_json::Value>,
+    ) {
+        if self
+            .portfolio
+            .positions
+            .get(instrument)
+            .is_some_and(|position| position.is_option)
+        {
+            self.option_intents.push(OptionIntent::Close {
+                instrument_key: instrument.to_owned(),
+                reason: reason.to_owned(),
+                tags,
+            });
+            return;
+        }
+        self.close(instrument, reason);
     }
 
     pub fn close_all(&mut self, reason: &str) {
@@ -520,18 +546,24 @@ where
                 OptionIntent::Close {
                     instrument_key,
                     reason,
+                    tags,
                 },
                 Some(fill),
-            ) => portfolio
-                .close(
-                    instrument_key,
-                    fill.price,
-                    bar.candle.timestamp_utc,
-                    reason,
-                    false,
-                    None,
-                )
-                .is_some(),
+            ) => {
+                if !tags.is_empty() {
+                    portfolio.set_position_tags(instrument_key, tags.clone());
+                }
+                portfolio
+                    .close(
+                        instrument_key,
+                        fill.price,
+                        bar.candle.timestamp_utc,
+                        reason,
+                        false,
+                        None,
+                    )
+                    .is_some()
+            }
             (_, None) => false,
         };
         let result = if filled {
@@ -542,4 +574,118 @@ where
         strategy.on_option_order(result);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::portfolio::IndianCostModel;
+
+    struct FillAll;
+
+    impl OptionExecutor for FillAll {
+        fn execute<'a>(
+            &'a mut self,
+            _intent: OptionIntent,
+            _bar: &'a StrategyBar,
+        ) -> OptionExecutionFuture<'a> {
+            Box::pin(async {
+                Ok(Some(OptionFill {
+                    instrument_key: "OPT1".to_owned(),
+                    symbol: "OPT1".to_owned(),
+                    price: 95.0,
+                    strike: 24_000,
+                    option_type: "CE".to_owned(),
+                }))
+            })
+        }
+    }
+
+    struct NoopStrategy;
+
+    impl Strategy for NoopStrategy {
+        type Error = std::convert::Infallible;
+
+        fn on_bar(&mut self, _ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    fn bar() -> StrategyBar {
+        StrategyBar {
+            instrument: "FUT".to_owned(),
+            candle: Candle {
+                timestamp_utc: DateTime::from_timestamp(1_700_000_000, 0).expect("valid ts"),
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 10,
+            },
+            trading_date: NaiveDate::from_ymd_opt(2023, 11, 14).expect("valid date"),
+        }
+    }
+
+    #[tokio::test]
+    async fn close_option_tagged_merges_exit_tags_into_trade() {
+        let mut portfolio = Portfolio::new(100_000.0, IndianCostModel::flat_10());
+        let ts = DateTime::from_timestamp(1_700_000_000, 0).expect("valid ts");
+        portfolio
+            .open("OPT1", "OPT1", 75, 90.0, ts, true, Some(24_000), Some("CE".into()))
+            .expect("open");
+        let mut entry_tags = BTreeMap::new();
+        entry_tags.insert("signal_indicator".to_owned(), serde_json::json!("ut_bot"));
+        portfolio.set_position_tags("OPT1", entry_tags);
+
+        let bar = bar();
+        let mut intents = Vec::new();
+        let mut last_prices = BTreeMap::new();
+        last_prices.insert("OPT1".to_owned(), 95.0);
+        {
+            let mut ctx = StrategyContext {
+                bar: &bar,
+                allow_new_orders: true,
+                portfolio: &mut portfolio,
+                last_prices: &last_prices,
+                option_intents: &mut intents,
+            };
+            let mut exit_tags = BTreeMap::new();
+            exit_tags.insert("exit_reason_detail".to_owned(), serde_json::json!("tp_hit"));
+            ctx.close_option_tagged("OPT1", "tp_hit", exit_tags);
+        }
+        assert_eq!(intents.len(), 1);
+        assert!(
+            matches!(
+                &intents[0],
+                OptionIntent::Close { tags, .. } if tags.get("exit_reason_detail").is_some()
+            ),
+            "close intent carries the exit tags"
+        );
+
+        let mut strategy = NoopStrategy;
+        let mut executor = FillAll;
+        process_option_intents(
+            &mut strategy,
+            &mut executor,
+            intents,
+            &bar,
+            &mut portfolio,
+        )
+        .await
+        .expect("intents processed");
+
+        let trade = portfolio.closed_trades.first().expect("trade closed");
+        assert_eq!(
+            trade.tags.get("signal_indicator").and_then(|v| v.as_str()),
+            Some("ut_bot")
+        );
+        assert_eq!(
+            trade.tags.get("exit_reason_detail").and_then(|v| v.as_str()),
+            Some("tp_hit")
+        );
+        assert_eq!(
+            trade.tags.get("exit_reason").and_then(|v| v.as_str()),
+            Some("tp_hit")
+        );
+    }
 }
