@@ -2323,6 +2323,17 @@ impl IndstocksOptionExecutor {
     }
 }
 
+fn band_scan_offsets(option_type: &str, requested_offset: i64) -> Vec<i64> {
+    if requested_offset != 0 {
+        return vec![requested_offset];
+    }
+    if option_type == "PE" {
+        vec![0, -1, -2, -3, -4, -5, -6, 1]
+    } else {
+        vec![0, 1, 2, 3, 4, 5, 6, -1]
+    }
+}
+
 impl OptionExecutor for IndstocksOptionExecutor {
     fn execute<'a>(
         &'a mut self,
@@ -2336,6 +2347,7 @@ impl OptionExecutor for IndstocksOptionExecutor {
                     option_type,
                     strike_offset,
                     reference_price,
+                    premium_band,
                     ..
                 } => {
                     if underlying_key != self.underlying_key {
@@ -2352,6 +2364,42 @@ impl OptionExecutor for IndstocksOptionExecutor {
                         .resolver
                         .atm_strike(reference_price)
                         .ok_or_else(|| "cannot calculate ATM option strike".to_owned())?;
+                    if let Some((min_p, max_p)) = premium_band
+                        && strike_offset == 0
+                    {
+                        for offset in band_scan_offsets(&option_type, strike_offset) {
+                            let Some(strike) = atm.checked_add(offset * self.resolver.atm_step())
+                            else {
+                                continue;
+                            };
+                            let Ok(Some(resolved)) =
+                                self.resolver.resolve(expiry, strike, &option_type).await
+                            else {
+                                continue;
+                            };
+                            let Ok(candles) =
+                                self.candles_for(&resolved.contract, bar.trading_date).await
+                            else {
+                                continue;
+                            };
+                            if let Some(candle) = candles
+                                .iter()
+                                .filter(|candle| candle.timestamp_utc <= bar.candle.timestamp_utc)
+                                .max_by_key(|candle| candle.timestamp_utc)
+                                && candle.close >= min_p
+                                && candle.close <= max_p
+                            {
+                                return Ok(Some(OptionFill {
+                                    instrument_key: resolved.contract.identifier.clone(),
+                                    symbol: resolved.contract.identifier,
+                                    price: candle.close,
+                                    strike: resolved.contract.strike,
+                                    option_type: resolved.contract.option_type,
+                                }));
+                            }
+                        }
+                        return Ok(None);
+                    }
                     let strike = atm
                         .checked_add(strike_offset * self.resolver.atm_step())
                         .ok_or_else(|| "option strike overflow".to_owned())?;
@@ -5708,6 +5756,13 @@ mod tests {
         assert_eq!(pnl[&day(2)], -3_000.0);
         assert_eq!(pnl[&day(3)], 8_000.0);
         assert!((book_return_pct(&days, 500_000.0) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn band_scan_offsets_order_ce_and_pe() {
+        assert_eq!(band_scan_offsets("CE", 0), vec![0, 1, 2, 3, 4, 5, 6, -1]);
+        assert_eq!(band_scan_offsets("PE", 0), vec![0, -1, -2, -3, -4, -5, -6, 1]);
+        assert_eq!(band_scan_offsets("CE", 2), vec![2]);
     }
 
     fn candle(timestamp: &str, price: f64) -> Candle {
