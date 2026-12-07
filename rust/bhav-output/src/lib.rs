@@ -289,6 +289,18 @@ fn write_trades(file: File, portfolio: &Portfolio<IndianCostModel>) -> Result<()
         Field::new("costs", DataType::Float64, false),
         Field::new("pnl_net", DataType::Float64, false),
         Field::new("reason", DataType::Utf8, false),
+        Field::new("signal_indicator", DataType::Utf8, false),
+        Field::new("timeframe", DataType::Utf8, false),
+        Field::new("signal_candle_open", DataType::Float64, false),
+        Field::new("signal_candle_high", DataType::Float64, false),
+        Field::new("signal_candle_low", DataType::Float64, false),
+        Field::new("signal_candle_close", DataType::Float64, false),
+        Field::new("signal_candle_volume", DataType::Float64, false),
+        Field::new("entry_reason", DataType::Utf8, false),
+        Field::new("exit_reason", DataType::Utf8, false),
+        Field::new("vix", DataType::Float64, false),
+        Field::new("baiter_filter", DataType::Utf8, false),
+        Field::new("tags_json", DataType::Utf8, false),
     ]));
     let mut writer = ArrowWriter::try_new(file, schema.clone(), None)?;
     for rows in portfolio.closed_trades.chunks(65_536) {
@@ -311,6 +323,45 @@ fn write_trades(file: File, portfolio: &Portfolio<IndianCostModel>) -> Result<()
         let costs = Float64Array::from_iter_values(rows.iter().map(|trade| trade.costs));
         let net = Float64Array::from_iter_values(rows.iter().map(|trade| trade.pnl_net));
         let reasons = StringArray::from_iter_values(rows.iter().map(|trade| trade.reason.as_str()));
+        let tag_str = |trade: &Trade, key: &str| -> String {
+            trade
+                .tags
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let tag_f64 = |trade: &Trade, key: &str| -> f64 {
+            trade
+                .tags
+                .get(key)
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        };
+        let signal_indicator =
+            StringArray::from_iter_values(rows.iter().map(|t| tag_str(t, "signal_indicator")));
+        let timeframe = StringArray::from_iter_values(rows.iter().map(|t| tag_str(t, "timeframe")));
+        let sig_o = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "signal_candle_open")));
+        let sig_h = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "signal_candle_high")));
+        let sig_l = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "signal_candle_low")));
+        let sig_c = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "signal_candle_close")));
+        let sig_v = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "signal_candle_volume")));
+        let entry_reason =
+            StringArray::from_iter_values(rows.iter().map(|t| tag_str(t, "entry_reason")));
+        let exit_reason = StringArray::from_iter_values(rows.iter().map(|t| {
+            t.tags
+                .get("exit_reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(t.reason.as_str())
+                .to_owned()
+        }));
+        let vix = Float64Array::from_iter_values(rows.iter().map(|t| tag_f64(t, "vix")));
+        let baiter_filter =
+            StringArray::from_iter_values(rows.iter().map(|t| tag_str(t, "baiter_filter")));
+        let tags_json = StringArray::from_iter_values(
+            rows.iter()
+                .map(|t| serde_json::to_string(&t.tags).unwrap_or_else(|_| "{}".to_owned())),
+        );
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
@@ -325,6 +376,18 @@ fn write_trades(file: File, portfolio: &Portfolio<IndianCostModel>) -> Result<()
                 Arc::new(costs),
                 Arc::new(net),
                 Arc::new(reasons),
+                Arc::new(signal_indicator),
+                Arc::new(timeframe),
+                Arc::new(sig_o),
+                Arc::new(sig_h),
+                Arc::new(sig_l),
+                Arc::new(sig_c),
+                Arc::new(sig_v),
+                Arc::new(entry_reason),
+                Arc::new(exit_reason),
+                Arc::new(vix),
+                Arc::new(baiter_filter),
+                Arc::new(tags_json),
             ],
         )?;
         writer.write(&batch)?;
@@ -378,7 +441,13 @@ fn read_trades(path: &Path) -> Result<Vec<Trade>, OutputError> {
         let costs = float_column(&batch, "costs")?;
         let net = float_column(&batch, "pnl_net")?;
         let reasons = string_column(&batch, "reason")?;
+        let tags_json_col = batch
+            .column_by_name("tags_json")
+            .and_then(|array| array.as_any().downcast_ref::<StringArray>());
         for index in 0..batch.num_rows() {
+            let tags: BTreeMap<String, Value> = tags_json_col
+                .and_then(|col| serde_json::from_str(col.value(index)).ok())
+                .unwrap_or_default();
             trades.push(Trade {
                 symbol: symbols.value(index).to_owned(),
                 instrument_key: instruments.value(index).to_owned(),
@@ -393,7 +462,7 @@ fn read_trades(path: &Path) -> Result<Vec<Trade>, OutputError> {
                 costs: costs.value(index),
                 pnl_net: net.value(index),
                 reason: reasons.value(index).to_owned(),
-                tags: BTreeMap::new(),
+                tags,
             });
         }
     }
@@ -444,5 +513,90 @@ fn redact_secrets(value: Value) -> Value {
         }
         Value::Array(values) => Value::Array(values.into_iter().map(redact_secrets).collect()),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bhav_engine::{metrics::compute_metrics, portfolio::Portfolio};
+
+    #[test]
+    fn trades_parquet_roundtrips_signal_and_candle_tags() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = ResultWriter::new(dir.path());
+        let mut p = Portfolio::new(10_000.0, IndianCostModel::flat_10());
+        let ts = DateTime::from_timestamp(1_700_000_000, 0).expect("ts");
+        p.open("OPT1", "OPT1", 75, 90.0, ts, true, Some(24000), Some("CE".into()))
+            .expect("open");
+        let mut tags = BTreeMap::new();
+        tags.insert("signal_indicator".to_owned(), serde_json::json!("fs_ut_bot"));
+        tags.insert("timeframe".to_owned(), serde_json::json!("1m"));
+        tags.insert("signal_candle_open".to_owned(), serde_json::json!(24010.0));
+        tags.insert("signal_candle_high".to_owned(), serde_json::json!(24025.0));
+        tags.insert("signal_candle_low".to_owned(), serde_json::json!(24005.0));
+        tags.insert("signal_candle_close".to_owned(), serde_json::json!(24020.0));
+        tags.insert("signal_candle_volume".to_owned(), serde_json::json!(12500.0));
+        tags.insert("entry_reason".to_owned(), serde_json::json!("ut_flip_up"));
+        tags.insert("vix".to_owned(), serde_json::json!(13.45));
+        tags.insert("baiter_filter".to_owned(), serde_json::json!("sweep_reclaim"));
+        p.set_position_tags("OPT1", tags);
+        p.close("OPT1", 93.0, ts, "tp_hit", false, None).expect("close");
+
+        let metrics = compute_metrics(&p);
+        writer
+            .write("run_tags", &p, &metrics, "fast_scalp", serde_json::json!({}))
+            .expect("write");
+        let loaded = writer.read("run_tags").expect("read");
+        let t = &loaded.trades[0];
+        assert_eq!(t.tags.get("signal_indicator").and_then(|v| v.as_str()), Some("fs_ut_bot"));
+        assert_eq!(t.tags.get("timeframe").and_then(|v| v.as_str()), Some("1m"));
+        assert_eq!(t.tags.get("signal_candle_close").and_then(|v| v.as_f64()), Some(24020.0));
+        assert_eq!(t.tags.get("vix").and_then(|v| v.as_f64()), Some(13.45));
+        assert_eq!(t.tags.get("exit_reason").and_then(|v| v.as_str()), Some("tp_hit"));
+    }
+
+    #[test]
+    fn read_trades_parquet_handles_legacy_schema_without_new_columns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_trades.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8, false),
+            Field::new("instrument_key", DataType::Utf8, false),
+            Field::new("entry_time", DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), false),
+            Field::new("exit_time", DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), false),
+            Field::new("qty", DataType::Int64, false),
+            Field::new("entry_price", DataType::Float64, false),
+            Field::new("exit_price", DataType::Float64, false),
+            Field::new("pnl_gross", DataType::Float64, false),
+            Field::new("costs", DataType::Float64, false),
+            Field::new("pnl_net", DataType::Float64, false),
+            Field::new("reason", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["OPT1"])),
+                Arc::new(StringArray::from(vec!["OPT1"])),
+                Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_000i64]).with_timezone("UTC")),
+                Arc::new(TimestampMillisecondArray::from(vec![1_700_000_060_000i64]).with_timezone("UTC")),
+                Arc::new(Int64Array::from(vec![75i64])),
+                Arc::new(Float64Array::from(vec![90.0])),
+                Arc::new(Float64Array::from(vec![92.0])),
+                Arc::new(Float64Array::from(vec![150.0])),
+                Arc::new(Float64Array::from(vec![25.0])),
+                Arc::new(Float64Array::from(vec![125.0])),
+                Arc::new(StringArray::from(vec!["tp_hit"])),
+            ],
+        )
+        .expect("batch");
+        let mut w = ArrowWriter::try_new(File::create(&path).expect("create"), schema, None).expect("writer");
+        w.write(&batch).expect("write");
+        w.close().expect("close");
+
+        let trades = read_trades(&path).expect("read legacy trades");
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].reason, "tp_hit");
+        assert!(trades[0].tags.is_empty());
     }
 }

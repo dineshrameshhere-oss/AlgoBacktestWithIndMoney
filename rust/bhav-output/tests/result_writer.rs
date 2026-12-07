@@ -132,6 +132,6 @@ fn zero_trade_runs_still_publish_readable_empty_parquet_artifacts() {
             .unwrap()
             .build()
             .unwrap();
-    assert_eq!(reader.schema().fields().len(), 11);
+    assert_eq!(reader.schema().fields().len(), 23);
     assert_eq!(reader.count(), 0);
 }
