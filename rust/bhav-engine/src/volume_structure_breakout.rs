@@ -731,6 +731,143 @@ mod tests {
         assert!(entered, "session 2 close above prev day high should fire EnterLong");
     }
 
+    /// Drive 1-minute bars and return each bar's action.
+    ///
+    /// The strategy only evaluates a signal when a 5-minute bucket COMPLETES,
+    /// and it evaluates the COMPLETED bucket (minutes m-5..m-1). So a close
+    /// that must trigger a signal has to be produced during the bucket that
+    /// ends at minute `m` - i.e. the value for bucket k must already differ
+    /// at the START of that bucket.
+    /// `close_pos` places the close inside the bar range: 0.0 = at the low,
+    /// 1.0 = at the high. It matters because the VReversal signal requires the
+    /// close in the upper half of the bar (`strong_up`), which a close at the
+    /// midpoint can never satisfy.
+    fn drive(
+        s: &mut VolumeStructureBreakout,
+        date: NaiveDate,
+        close_of: impl Fn(u32) -> f64,
+        span: f64,
+        close_pos: f64,
+    ) -> Vec<TradetronAction> {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let mut out = Vec::new();
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let c = close_of(m);
+            let high = c + span * (1.0 - close_pos);
+            let low = c - span * close_pos;
+            let bar = StrategyBar {
+                trading_date: date,
+                candle: Candle {
+                    timestamp_utc: dt.with_timezone(&Utc),
+                    open: c - span * 0.2,
+                    high,
+                    low,
+                    close: c,
+                    volume: 1000,
+                },
+                instrument: "TEST".to_owned(),
+            };
+            out.push(s.on_bar(&bar, None));
+        }
+        out
+    }
+
+    #[test]
+    fn ema_ribbon_fires_when_fast_slow_trend_stack_aligned_and_price_reclaims() {
+        use bhav_data::market_data::Candle;
+        use chrono::{NaiveDate, TimeZone, Utc};
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::EmaRibbon,
+            ema_fast_period: 3,
+            ema_slow_period: 6,
+            ema_trend_period: 9,
+            ..Default::default()
+        });
+        s.start_session(date, &[12.0; 15]);
+        // A steady uptrend stacks fast > slow > trend. The final bucket pulls
+        // back to the fast EMA and closes back above it.
+        let mut entered = false;
+        for m in 555..900u32 {
+            let base = 100.0 + (m - 555) as f64 * 0.5;
+            let last_bucket = m >= 875;
+            let c = if last_bucket { base - 1.5 } else { base };
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let bar = StrategyBar {
+                trading_date: date,
+                candle: Candle {
+                    timestamp_utc: dt.with_timezone(&Utc),
+                    open: c - 0.1,
+                    high: c + 0.1,
+                    low: c - 0.4,
+                    close: c,
+                    volume: 1000,
+                },
+                instrument: "TEST".to_owned(),
+            };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) {
+                entered = true;
+                break;
+            }
+        }
+        assert!(entered, "EmaRibbon should fire when the EMAs are stacked and price reclaims the fast EMA");
+    }
+
+    #[test]
+    fn vwap_pullback_fires_when_price_reclaims_a_rising_vwap() {
+        use chrono::NaiveDate;
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::VwapPullback,
+            ..Default::default()
+        });
+        s.start_session(date, &[12.0; 15]);
+        // A flat series keeps the 5-minute VWAP at 100. The final bucket closes
+        // a hair above it, so price has pulled back TO the VWAP and reclaimed it.
+        let acts = drive(&mut s, date, |m| if m >= 875 { 100.01 } else { 100.0 }, 0.4, 0.5);
+        let entered = acts.iter().any(|a| matches!(a, TradetronAction::EnterLong));
+        assert!(entered, "VwapPullback should fire on a VWAP reclaim in an uptrend");
+    }
+
+    #[test]
+    fn orb_vwap_fires_when_price_breaks_the_opening_range_above_vwap() {
+        use chrono::NaiveDate;
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::OrbVwap,
+            or_bars: 3,
+            orb_pullback: false,
+            ..Default::default()
+        });
+        s.start_session(date, &[12.0; 15]);
+        // The first three 5-minute bars sit at 100 (opening range 100). Price
+        // breaks above that range only in the final bucket, so the PREVIOUS
+        // close is still inside the range and the break is a genuine cross.
+        let acts = drive(&mut s, date, |m| if m >= 875 { 101.5 } else { 100.0 }, 0.4, 0.5);
+        let entered = acts.iter().any(|a| matches!(a, TradetronAction::EnterLong));
+        assert!(entered, "OrbVwap should fire on an opening-range break above VWAP");
+    }
+
+    #[test]
+    fn v_reversal_fires_when_a_sweep_low_reclaims_the_recent_low() {
+        use chrono::NaiveDate;
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::VReversal,
+            sweep_lookback: 10,
+            ..Default::default()
+        });
+        s.start_session(date, &[12.0; 15]);
+        // A flat 100.2 series establishes a recent low. The final bucket sweeps
+        // strictly below that low and closes back above it (a reversal candle),
+        // with the close in the upper half of its range so `strong_up` holds.
+        let acts = drive(&mut s, date, |m| if m >= 875 { 100.0 } else { 100.2 }, 0.4, 0.7);
+        let entered = acts.iter().any(|a| matches!(a, TradetronAction::EnterLong));
+        assert!(entered, "VReversal should fire when a sweep low is reclaimed");
+    }
+
     #[test]
     fn rejected_entry_refunds_daily_count_and_clears_pending_trade() {
         use bhav_data::market_data::Candle;
