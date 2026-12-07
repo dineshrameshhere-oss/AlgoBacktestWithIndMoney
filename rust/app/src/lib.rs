@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path as FsPath, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 
 use axum::{
     Form, Json, Router,
@@ -18,6 +23,23 @@ use bhav_data::{
     instruments::{InstrumentResolver, OptionContract},
     planner::{DateRangeError, RequestWindow, plan_request_windows},
 };
+use bhav_engine::strategy::{
+    ChannelKind, SignalSide, TradetronAction, TradetronBbFutures, TradetronBbFuturesParams,
+    TradetronPositionView,
+};
+use bhav_engine::proxy_v2::{ProxyV2, ProxyV2Params};
+use bhav_engine::ema_adx_st_trend::{EmaAdxStTrend, EmaAdxStTrendParams};
+use bhav_engine::enhanced_bb_pivot_st::{EnhancedBbPivotSt, EnhancedBbPivotStParams};
+use bhav_engine::hybrid_sweep_trend::{HybridSweepTrend, HybridSweepTrendParams};
+use bhav_engine::ifvg_sweep::{IfvgSweep, IfvgSweepParams};
+use bhav_engine::liquidity_sweep::{LiquiditySweep, LiquiditySweepParams};
+use bhav_engine::mean_rev_vol_breakout::{MeanRevVolBreakout, MeanRevVolBreakoutParams};
+use bhav_engine::mtf_confluence::{MtFConfluence, MtFConfluenceParams};
+use bhav_engine::gap_and_go::{GapAndGo, GapAndGoParams};
+use bhav_engine::volume_structure_breakout::{EntryMode, VolumeStructureBreakout, VolumeStructureParams};
+use bhav_engine::orb_vwap_volume::{OrbVwapVolume, OrbVwapVolumeParams};
+use bhav_engine::tradetron_sweep::{TradetronSweep, TradetronSweepParams};
+use bhav_engine::vwap_zscore_reversion::{VwapZscoreReversion, VwapZscoreReversionParams};
 use bhav_engine::{
     engine::{
         BacktestConfig, BacktestEvent, OptionExecutionFuture, OptionExecutor, OptionFill,
@@ -26,17 +48,23 @@ use bhav_engine::{
     },
     metrics::{DEFAULT_MONTE_CARLO_SEED, compute_metrics, run_monte_carlo},
     portfolio::IndianCostModel,
-    strategy::{NiftyPivotBollingerSupertrendRsi, SignalAction, SignalSide},
+    strategy::{NiftyPivotBollingerSupertrendRsi, SignalAction},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use chrono::{Days, NaiveDate};
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::RwLock;
 
 const MAX_ACTIVE_RUNS: usize = 2;
 const NIFTY_OPTIONS_STRATEGY: &str = "dd_nifty_pivot_bb_supertrend_rsi";
+const BB_FUTURES_STRATEGY: &str = "dd_nifty_bb_futures_v1";
+const PROXY_V2_STRATEGY: &str = "nifty_proxy_v2";
+const LIQUIDITY_SWEEP_STRATEGY: &str = "nifty_liquidity_sweep";
+const IFVG_SWEEP_STRATEGY: &str = "nifty_ifvg_sweep";
+const TRADETRON_SWEEP_STRATEGY: &str = "nifty_tradetron_sweep";
+const VARIANT_CONCURRENCY: usize = 4;
 type BacktestEventStream<'a> = Pin<
     Box<
         dyn Stream<
@@ -137,6 +165,8 @@ pub struct RunRequest {
     pub end_date: String,
     pub underlying: String,
     pub starting_capital: f64,
+    #[serde(default)]
+    pub params: Option<TradetronBbFuturesParams>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +264,7 @@ async fn start_form_run(
         end_date: form.end_date,
         underlying: form.underlying,
         starting_capital: form.starting_capital,
+        params: None,
     };
     match begin_run(state, request).await {
         Ok(id) => Redirect::to(&format!("/runs/{id}")).into_response(),
@@ -471,17 +502,21 @@ async fn begin_run(
 ) -> Result<String, (StatusCode, &'static str)> {
     if !matches!(
         request.strategy.as_str(),
-        "sample_long_futures" | NIFTY_OPTIONS_STRATEGY
+        "sample_long_futures" | NIFTY_OPTIONS_STRATEGY | BB_FUTURES_STRATEGY
     ) {
         return Err((
             StatusCode::BAD_REQUEST,
-            "strategy must be sample_long_futures or dd_nifty_pivot_bb_supertrend_rsi",
+            "strategy must be sample_long_futures, dd_nifty_pivot_bb_supertrend_rsi or dd_nifty_bb_futures_v1",
         ));
     }
-    if request.strategy == NIFTY_OPTIONS_STRATEGY && request.underlying != "NSE_INDEX|Nifty 50" {
+    if matches!(
+        request.strategy.as_str(),
+        NIFTY_OPTIONS_STRATEGY | BB_FUTURES_STRATEGY
+    ) && request.underlying != "NSE_INDEX|Nifty 50"
+    {
         return Err((
             StatusCode::BAD_REQUEST,
-            "the translated options strategy currently supports NIFTY 50 only",
+            "the translated options strategies currently support NIFTY 50 only",
         ));
     }
     let start = NaiveDate::parse_from_str(&request.start_date, "%Y-%m-%d")
@@ -593,6 +628,66 @@ async fn execute_run(
                     config,
                 )),
                 "front-month-futures",
+            )
+            } else if request.strategy == BB_FUTURES_STRATEGY {
+            let history_start = start
+                .checked_sub_days(Days::new(40))
+                .unwrap_or(start);
+            let prior_sessions = daily_futures_hlc_by_date(
+                &client,
+                cache.clone(),
+                &request.underlying,
+                history_start,
+                end,
+            )
+            .await?;
+            let vix_sessions = daily_close_by_date(
+                &client,
+                cache.clone(),
+                "INDIA VIX",
+                history_start,
+                end,
+            )
+            .await?;
+            let blocked = blocked_monthly_expiry_dates(
+                &client,
+                &request.underlying,
+                start,
+                end,
+            )
+            .await?;
+            let batches = cached_futures_range(
+                &client,
+                cache.clone(),
+                &request.underlying,
+                "1minute",
+                start,
+                end,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let executor = IndstocksOptionExecutor::new(
+                client.clone(),
+                cache,
+                &request.underlying,
+            )?;
+            (
+                Box::pin(run_streaming_with_options(
+                    batches,
+                    TradetronOptionsStrategy {
+                        signal: TradetronBbFutures::new(
+                            request.params.clone().unwrap_or_default(),
+                        ),
+                        underlying_key: request.underlying.clone(),
+                        lot_size,
+                        prior_sessions,
+                        vix_sessions,
+                        blocked,
+                    },
+                    config,
+                    executor,
+                )),
+                "5m-resampled-futures-signals/nifty-index-options",
             )
             } else {
             let history_start = start
@@ -832,6 +927,53 @@ async fn daily_futures_hlc_by_date(
         }
     }
     Ok(rows)
+}
+
+/// Dates that are two or three calendar days before that month's last NIFTY expiry.
+async fn blocked_monthly_expiry_dates(
+    client: &IndstocksClient,
+    underlying_key: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<BTreeSet<NaiveDate>, String> {
+    let from = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let to = end.checked_add_days(Days::new(40)).unwrap_or(end);
+    let expiries = client
+        .option_expiries(underlying_key, from, to)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(blocked_monthly_expiry_dates_from(&expiries, start, end))
+}
+
+fn blocked_monthly_expiry_dates_from(
+    expiries: &[NaiveDate],
+    start: NaiveDate,
+    end: NaiveDate,
+) -> BTreeSet<NaiveDate> {
+    let mut monthly: BTreeMap<(i32, u32), NaiveDate> = BTreeMap::new();
+    for &expiry in expiries {
+        monthly
+            .entry((expiry.year(), expiry.month()))
+            .and_modify(|latest| {
+                if expiry > *latest {
+                    *latest = expiry;
+                }
+            })
+            .or_insert(expiry);
+    }
+    let mut blocked = BTreeSet::new();
+    let mut day = start;
+    while day <= end {
+        if let Some(expiry) = monthly.get(&(day.year(), day.month())) {
+            let days = (*expiry - day).num_days();
+            if days == 2 || days == 3 {
+                blocked.insert(day);
+            }
+        }
+        let Some(next) = day.succ_opt() else { break };
+        day = next;
+    }
+    blocked
 }
 
 fn coverage_is_complete(
@@ -1107,6 +1249,1018 @@ impl Strategy for SampleLongFutures {
     }
 }
 
+struct TradetronOptionsStrategy {
+    signal: TradetronBbFutures,
+    underlying_key: String,
+    lot_size: i64,
+    prior_sessions: BTreeMap<NaiveDate, (f64, f64, f64)>,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+    blocked: BTreeSet<NaiveDate>,
+}
+
+impl Strategy for TradetronOptionsStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let prior_hlc = self
+            .prior_sessions
+            .range(..date)
+            .next_back()
+            .map(|(_, value)| *value);
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal
+            .start_session(prior_hlc, &vix, self.blocked.contains(&date));
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct ProxyV2Strategy {
+    signal: ProxyV2,
+    underlying_key: String,
+    lot_size: i64,
+    prior_sessions: BTreeMap<NaiveDate, (f64, f64, f64)>,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for ProxyV2Strategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let prior_hlc = self
+            .prior_sessions
+            .range(..date)
+            .next_back()
+            .map(|(_, value)| *value);
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal
+            .start_session(prior_hlc, &vix, ctx.bar.candle.open);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct LiquiditySweepStrategy {
+    signal: LiquiditySweep,
+    underlying_key: String,
+    lot_size: i64,
+}
+
+struct IfvgSweepStrategy {
+    signal: IfvgSweep,
+    underlying_key: String,
+    lot_size: i64,
+}
+
+struct TradetronSweepStrategy {
+    signal: TradetronSweep,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+    last_trade_count: usize,
+}
+
+impl Strategy for TradetronSweepStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        while self.last_trade_count < ctx.portfolio.closed_trades.len() {
+            let pnl = ctx.portfolio.closed_trades[self.last_trade_count].pnl_net;
+            self.signal.record_closed_trade_pnl(pnl);
+            self.last_trade_count += 1;
+        }
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+impl Strategy for IfvgSweepStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, _ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        self.signal.start_session();
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+impl Strategy for LiquiditySweepStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, _ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        self.signal.start_session();
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+// New strategy wrappers for the 4 approaches
+
+struct HybridSweepTrendStrategy {
+    signal: HybridSweepTrend,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for HybridSweepTrendStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct MeanRevVolBreakoutStrategy {
+    signal: MeanRevVolBreakout,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for MeanRevVolBreakoutStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct MtFConfluenceStrategy {
+    signal: MtFConfluence,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for MtFConfluenceStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct EnhancedBbPivotStStrategy {
+    signal: EnhancedBbPivotSt,
+    underlying_key: String,
+    lot_size: i64,
+    prior_sessions: BTreeMap<NaiveDate, (f64, f64, f64)>,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+    blocked: BTreeSet<NaiveDate>,
+}
+
+impl Strategy for EnhancedBbPivotStStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let prior_hlc = self
+            .prior_sessions
+            .range(..date)
+            .next_back()
+            .map(|(_, value)| *value);
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(prior_hlc, &vix, self.blocked.contains(&date));
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+// New indicator-combination wrappers (non-BB)
+
+struct VolumeStructureStrategy {
+    signal: VolumeStructureBreakout,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for VolumeStructureStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position.as_ref()) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(self.underlying_key.clone(), "CE", 0, 1, self.lot_size, ctx.bar.candle.close);
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(self.underlying_key.clone(), "PE", 0, 1, self.lot_size, ctx.bar.candle.close);
+            }
+            TradetronAction::Exit(reason) => {
+                let _ = ctx.close_all(reason);
+            }
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct OrbVwapVolumeStrategy {
+    signal: OrbVwapVolume,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for OrbVwapVolumeStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct EmaAdxStTrendStrategy {
+    signal: EmaAdxStTrend,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for EmaAdxStTrendStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct VwapZscoreReversionStrategy {
+    signal: VwapZscoreReversion,
+    underlying_key: String,
+    lot_size: i64,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for VwapZscoreReversionStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "CE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(
+                    self.underlying_key.clone(),
+                    "PE",
+                    0,
+                    1,
+                    self.lot_size,
+                    ctx.bar.candle.close,
+                );
+            }
+            TradetronAction::Exit(reason) => ctx.close_all(reason),
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
+struct GapGoStrategy {
+    signal: GapAndGo,
+    underlying_key: String,
+    lot_size: i64,
+    prior_sessions: BTreeMap<NaiveDate, (f64, f64, f64)>,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+}
+
+impl Strategy for GapGoStrategy {
+    type Error = std::convert::Infallible;
+
+    fn on_day_start(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let date = ctx.bar.trading_date;
+        let prev_close = self.prior_sessions.range(..date).rev().next().map(|(_, hlc)| hlc.2);
+        let mut vix = self
+            .vix_sessions
+            .range(..date)
+            .rev()
+            .take(15)
+            .map(|(_, close)| *close)
+            .collect::<Vec<_>>();
+        vix.reverse();
+        self.signal.start_session(date, prev_close, &vix);
+        Ok(())
+    }
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        let position = ctx
+            .portfolio
+            .positions
+            .values()
+            .find(|position| position.is_option)
+            .map(|position| {
+                let mark = ctx
+                    .mark_price(&position.instrument_key)
+                    .unwrap_or(position.avg_price);
+                TradetronPositionView {
+                    side: if position.option_type.as_deref() == Some("CE") {
+                        SignalSide::Long
+                    } else {
+                        SignalSide::Short
+                    },
+                    entry_price: position.avg_price,
+                    mark_price: mark,
+                    entry_time: position.entry_time,
+                }
+            });
+        match self.signal.on_bar(ctx.bar, position) {
+            TradetronAction::EnterLong => {
+                let _ = ctx.buy_option(self.underlying_key.clone(), "CE", 0, 1, self.lot_size, ctx.bar.candle.close);
+            }
+            TradetronAction::EnterShort => {
+                let _ = ctx.buy_option(self.underlying_key.clone(), "PE", 0, 1, self.lot_size, ctx.bar.candle.close);
+            }
+            TradetronAction::Exit(reason) => {
+                let _ = ctx.close_all(reason);
+            }
+            TradetronAction::Hold => {}
+        }
+        Ok(())
+    }
+}
+
 pub struct IndstocksOptionExecutor {
     client: IndstocksClient,
     cache: DeltaCandleCache,
@@ -1123,13 +2277,22 @@ impl IndstocksOptionExecutor {
     ) -> Result<Self, String> {
         let resolver = InstrumentResolver::new(client.clone(), underlying_key)
             .map_err(|error| error.to_string())?;
-        Ok(Self {
+        Ok(Self::with_resolver(client, cache, underlying_key, resolver))
+    }
+
+    pub fn with_resolver(
+        client: IndstocksClient,
+        cache: DeltaCandleCache,
+        underlying_key: &str,
+        resolver: InstrumentResolver,
+    ) -> Self {
+        Self {
             client,
             cache,
             resolver,
             underlying_key: underlying_key.to_owned(),
             day_candles: BTreeMap::new(),
-        })
+        }
     }
 
     async fn candles_for(
@@ -1264,6 +2427,2811 @@ pub fn default_runs_dir() -> PathBuf {
     PathBuf::from("runs")
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct VariantSpec {
+    pub name: String,
+    pub params: TradetronBbFuturesParams,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VariantOutcome {
+    pub name: String,
+    pub total_return_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub profit_factor: Option<f64>,
+    pub win_rate_pct: f64,
+    pub total_trades: usize,
+    pub ending_equity: f64,
+    pub result_path: String,
+}
+
+pub fn default_bb_futures_variants() -> Vec<VariantSpec> {
+    let base = TradetronBbFuturesParams::default();
+    let variant = |name: &str, params: TradetronBbFuturesParams| VariantSpec {
+        name: name.to_owned(),
+        params,
+    };
+    vec![
+        variant(
+            "exit_80_140",
+            TradetronBbFuturesParams {
+                stop_loss: 0.80,
+                target: 1.40,
+                ..base
+            },
+        ),
+        variant(
+            "exit_80_140_veto",
+            TradetronBbFuturesParams {
+                stop_loss: 0.80,
+                target: 1.40,
+                fake_breakout_veto: 1.0,
+                fake_breakout_vol_ratio: 0.7,
+                fake_breakout_close_frac: 0.05,
+                ..base
+            },
+        ),
+        variant(
+            "fade_absorption",
+            TradetronBbFuturesParams {
+                fade_enabled: 1.0,
+                fade_only: 1.0,
+                fade_volume_mult: 1.5,
+                fade_atr_stop_mult: 1.0,
+                fade_atr_target_mult: 1.5,
+                fade_max_hold_minutes: 60,
+                fade_premium_stop: 0.80,
+                ..base
+            },
+        ),
+        variant(
+            "fade_absorption_novol",
+            TradetronBbFuturesParams {
+                fade_enabled: 1.0,
+                fade_only: 1.0,
+                fade_volume_mult: 0.0,
+                fade_atr_stop_mult: 1.0,
+                fade_atr_target_mult: 1.5,
+                fade_max_hold_minutes: 60,
+                fade_premium_stop: 0.80,
+                ..base
+            },
+        ),
+        variant("exit_85_135", base),
+        variant(
+            "exit_90_130",
+            TradetronBbFuturesParams {
+                stop_loss: 0.90,
+                target: 1.30,
+                ..base
+            },
+        ),
+        variant(
+            "exit_75_125",
+            TradetronBbFuturesParams {
+                stop_loss: 0.75,
+                target: 1.25,
+                ..base
+            },
+        ),
+        variant(
+            "exit_95_145",
+            TradetronBbFuturesParams {
+                stop_loss: 0.95,
+                target: 1.45,
+                ..base
+            },
+        ),
+        variant(
+            "exit_80_150",
+            TradetronBbFuturesParams {
+                stop_loss: 0.80,
+                target: 1.50,
+                ..base
+            },
+        ),
+        variant(
+            "tsl12",
+            TradetronBbFuturesParams {
+                trailing_stop: 0.12,
+                ..base
+            },
+        ),
+        variant(
+            "tsl10",
+            TradetronBbFuturesParams {
+                trailing_stop: 0.10,
+                ..base
+            },
+        ),
+        variant(
+            "tsl15",
+            TradetronBbFuturesParams {
+                trailing_stop: 0.15,
+                ..base
+            },
+        ),
+        variant(
+            "hold45",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 45,
+                ..base
+            },
+        ),
+        variant(
+            "hold60",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 60,
+                ..base
+            },
+        ),
+        variant(
+            "entry0830_1430",
+            TradetronBbFuturesParams {
+                entry_start_minute: 510,
+                entry_end_minute: 870,
+                ..base
+            },
+        ),
+        variant(
+            "entry0825_1445",
+            TradetronBbFuturesParams {
+                entry_start_minute: 505,
+                entry_end_minute: 885,
+                ..base
+            },
+        ),
+        variant(
+            "adx_adx20",
+            TradetronBbFuturesParams {
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "ema200_entry",
+            TradetronBbFuturesParams {
+                ema_period: 200,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_breakout",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                ..base
+            },
+        ),
+        variant(
+            "vwap_breakout",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Vwap,
+                ..base
+            },
+        ),
+        variant(
+            "donchian_breakout",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Donchian,
+                donchian_period: 20,
+                ..base
+            },
+        ),
+        variant(
+            "vol_spike_filter",
+            TradetronBbFuturesParams {
+                volume_filter_mult: 1.5,
+                ..base
+            },
+        ),
+        variant(
+            "bb_adx",
+            TradetronBbFuturesParams {
+                bb_period: 18,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "adx_vwap",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Vwap,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_adx",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "donchian55",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Donchian,
+                donchian_period: 55,
+                ..base
+            },
+        ),
+        variant(
+            "vwap_adx",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Vwap,
+                adx_period: 14,
+                adx_threshold: 25.0,
+                ..base
+            },
+        ),
+        variant(
+            "volume_adx",
+            TradetronBbFuturesParams {
+                volume_filter_mult: 1.5,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "ema200_adx",
+            TradetronBbFuturesParams {
+                ema_period: 200,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                ..base
+            },
+        ),
+        variant(
+            "tsl08_adx",
+            TradetronBbFuturesParams {
+                trailing_stop: 0.08,
+                adx_period: 14,
+                adx_threshold: 25.0,
+                ..base
+            },
+        ),
+        variant(
+            "hold90",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "entry1115",
+            TradetronBbFuturesParams {
+                entry_end_minute: 675,
+                ..base
+            },
+        ),
+        variant(
+            "bb_adx_volume",
+            TradetronBbFuturesParams {
+                bb_period: 18,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                volume_filter_mult: 1.5,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_hold60",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                max_hold_minutes: 60,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_adx20_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                adx_period: 14,
+                adx_threshold: 20.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_adx25_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                adx_period: 14,
+                adx_threshold: 25.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_rsi65_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                rsi_long: 65.0,
+                rsi_short: 35.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_rsi65",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                rsi_long: 65.0,
+                rsi_short: 35.0,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_exit80_140_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                stop_loss: 0.80,
+                target: 1.40,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_narrow_hold90",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                keltner_multiplier: 1.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_narrow_rsi65",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                keltner_multiplier: 1.0,
+                rsi_long: 65.0,
+                rsi_short: 35.0,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_cutoff1515",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                entry_end_minute: 915,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_cutoff1530",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                entry_end_minute: 930,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_0900_1515",
+            TradetronBbFuturesParams {
+                max_hold_minutes: 90,
+                entry_start_minute: 540,
+                entry_end_minute: 915,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_exit80_140_hold90_rsi75",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                stop_loss: 0.80,
+                target: 1.40,
+                rsi_long: 75.0,
+                rsi_short: 25.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_exit80_140_hold90_rsi80",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                stop_loss: 0.80,
+                target: 1.40,
+                rsi_long: 80.0,
+                rsi_short: 20.0,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "keltner_exit80_140_hold90_tsl12",
+            TradetronBbFuturesParams {
+                channel_kind: ChannelKind::Keltner,
+                stop_loss: 0.80,
+                target: 1.40,
+                trailing_stop: 0.12,
+                max_hold_minutes: 90,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_dev18",
+            TradetronBbFuturesParams {
+                bb_deviation: 1.8,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_dev19",
+            TradetronBbFuturesParams {
+                bb_deviation: 1.9,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_period18",
+            TradetronBbFuturesParams {
+                bb_period: 18,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_dev18_rsi75",
+            TradetronBbFuturesParams {
+                bb_deviation: 1.8,
+                rsi_long: 75.0,
+                rsi_short: 25.0,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_dev19_rsi75",
+            TradetronBbFuturesParams {
+                bb_deviation: 1.9,
+                rsi_long: 75.0,
+                rsi_short: 25.0,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold120_entry0915_dev18",
+            TradetronBbFuturesParams {
+                bb_deviation: 1.8,
+                max_hold_minutes: 120,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d18",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.8,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p17_d18",
+            TradetronBbFuturesParams {
+                bb_period: 17,
+                bb_deviation: 1.8,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d19",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.9,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d17",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.7,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p15_d18",
+            TradetronBbFuturesParams {
+                bb_period: 15,
+                bb_deviation: 1.8,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p17_d19",
+            TradetronBbFuturesParams {
+                bb_period: 17,
+                bb_deviation: 1.9,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d16",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.6,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d165",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.65,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p15_d17",
+            TradetronBbFuturesParams {
+                bb_period: 15,
+                bb_deviation: 1.7,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p17_d17",
+            TradetronBbFuturesParams {
+                bb_period: 17,
+                bb_deviation: 1.7,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p15_d16",
+            TradetronBbFuturesParams {
+                bb_period: 15,
+                bb_deviation: 1.6,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p14_d18",
+            TradetronBbFuturesParams {
+                bb_period: 14,
+                bb_deviation: 1.8,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p14_d16",
+            TradetronBbFuturesParams {
+                bb_period: 14,
+                bb_deviation: 1.6,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p14_d17",
+            TradetronBbFuturesParams {
+                bb_period: 14,
+                bb_deviation: 1.7,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p15_d15",
+            TradetronBbFuturesParams {
+                bb_period: 15,
+                bb_deviation: 1.5,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p16_d155",
+            TradetronBbFuturesParams {
+                bb_period: 16,
+                bb_deviation: 1.55,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+        variant(
+            "bb_hold90_entry0915_p17_d16",
+            TradetronBbFuturesParams {
+                bb_period: 17,
+                bb_deviation: 1.6,
+                max_hold_minutes: 90,
+                entry_start_minute: 555,
+                ..base
+            },
+        ),
+    ]
+}
+
+fn existing_variant_outcome(
+    runs_dir: &FsPath,
+    start: NaiveDate,
+    end: NaiveDate,
+    underlying: &str,
+    starting_capital: f64,
+    variant: &VariantSpec,
+) -> Option<VariantOutcome> {
+    let expected_params = serde_json::to_value(variant.params).ok()?;
+    for entry in std::fs::read_dir(runs_dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let manifest: serde_json::Value = match std::fs::read(path.join("manifest.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(manifest) => manifest,
+            None => continue,
+        };
+        let Some(config) = manifest.get("config") else {
+            continue;
+        };
+        if manifest.get("strategy").and_then(|v| v.as_str()) != Some(BB_FUTURES_STRATEGY)
+            || config.get("start_date").and_then(|v| v.as_str()) != Some(&start.to_string())
+            || config.get("end_date").and_then(|v| v.as_str()) != Some(&end.to_string())
+            || config.get("underlying").and_then(|v| v.as_str()) != Some(underlying)
+            || config.get("starting_capital").and_then(|v| v.as_f64()) != Some(starting_capital)
+        {
+            continue;
+        }
+        let Some(mut params) = config.get("params").cloned() else {
+            continue;
+        };
+        if let (Some(actual), Some(expected)) = (
+            params.as_object_mut(),
+            expected_params.get("keltner_multiplier"),
+        ) {
+            actual
+                .entry("keltner_multiplier")
+                .or_insert_with(|| expected.clone());
+        }
+        // Older manifests predate the fake-breakout fields; treat missing as defaults.
+        if let Some(actual) = params.as_object_mut() {
+            let defaults = serde_json::to_value(TradetronBbFuturesParams::default())
+                .ok()
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            for key in [
+                "fake_breakout_veto",
+                "fake_breakout_vol_ratio",
+                "fake_breakout_close_frac",
+                "fade_enabled",
+                "fade_only",
+                "fade_volume_mult",
+                "fade_atr_stop_mult",
+                "fade_atr_target_mult",
+                "fade_max_hold_minutes",
+                "fade_premium_stop",
+            ] {
+                if let Some(default) = defaults.get(key) {
+                    actual.entry(key).or_insert_with(|| default.clone());
+                }
+            }
+        }
+        if params != expected_params {
+            continue;
+        }
+        if variant.params.channel_kind == ChannelKind::Donchian
+            && config
+                .get("donchian_lookback")
+                .and_then(|value| value.as_str())
+                != Some("previous_period_excluding_signal_bar")
+        {
+            continue;
+        }
+        let metrics: serde_json::Value = match std::fs::read(path.join("metrics.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            Some(metrics) => metrics,
+            None => continue,
+        };
+        let (
+            Some(total_return_pct),
+            Some(max_drawdown_pct),
+            Some(win_rate_pct),
+            Some(total_trades),
+            Some(ending_equity),
+        ) = (
+            metrics.get("total_return_pct").and_then(|v| v.as_f64()),
+            metrics.get("max_drawdown_pct").and_then(|v| v.as_f64()),
+            metrics.get("win_rate_pct").and_then(|v| v.as_f64()),
+            metrics.get("total_trades").and_then(|v| v.as_u64()),
+            metrics.get("ending_equity").and_then(|v| v.as_f64()),
+        )
+        else {
+            continue;
+        };
+        return Some(VariantOutcome {
+            name: variant.name.clone(),
+            total_return_pct,
+            max_drawdown_pct,
+            profit_factor: metrics.get("profit_factor").and_then(|v| v.as_f64()),
+            win_rate_pct,
+            total_trades: total_trades as usize,
+            ending_equity,
+            result_path: path.display().to_string(),
+        });
+    }
+    None
+}
+
+fn write_bb_futures_sweep_summary(
+    runs_dir: &FsPath,
+    start: NaiveDate,
+    end: NaiveDate,
+    underlying: &str,
+    starting_capital: f64,
+    outcomes: &[VariantOutcome],
+) -> Result<(), String> {
+    std::fs::create_dir_all(runs_dir).map_err(|error| error.to_string())?;
+    let summary = json!({
+        "strategy": BB_FUTURES_STRATEGY,
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "results": outcomes,
+    });
+    std::fs::write(
+        runs_dir.join("bb-futures-sweep-summary.json"),
+        serde_json::to_vec_pretty(&summary).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Run every variant over the same real-data window and write a ranked summary.
+pub async fn run_bb_futures_sweep(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    variants: &[VariantSpec],
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let mut outcomes = Vec::with_capacity(variants.len());
+    let mut pending = Vec::new();
+    for (index, variant) in variants.iter().enumerate() {
+        if let Some(outcome) =
+            existing_variant_outcome(&runs_dir, start, end, underlying, starting_capital, variant)
+        {
+            println!("[{}/{}] reuse {}", index + 1, variants.len(), variant.name);
+            outcomes.push(outcome);
+        } else {
+            pending.push((index, variant.clone()));
+        }
+    }
+    if pending.is_empty() {
+        outcomes.sort_by(|left, right| right.total_return_pct.total_cmp(&left.total_return_pct));
+        write_bb_futures_sweep_summary(
+            &runs_dir,
+            start,
+            end,
+            underlying,
+            starting_capital,
+            &outcomes,
+        )?;
+        return Ok(outcomes);
+    }
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions =
+        daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?;
+    let vix_sessions =
+        daily_close_by_date(&client, cache.clone(), "INDIA VIX", history_start, end).await?;
+    let resolver =
+        InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let expiries = resolver
+        .expiries()
+        .await
+        .map_err(|error| error.to_string())?
+        .to_vec();
+    let blocked = blocked_monthly_expiry_dates_from(&expiries, start, end);
+    let batches = cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+        .await
+        .map_err(|error| error.to_string())?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| error.to_string())?;
+    let batches = Arc::new(batches);
+    let tasks = pending.into_iter().map(|(index, variant)| {
+        let client = client.clone();
+        let cache = cache.clone();
+        let batches = Arc::clone(&batches);
+        let prior_sessions = prior_sessions.clone();
+        let vix_sessions = vix_sessions.clone();
+        let blocked = blocked.clone();
+        let resolver = resolver.clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        async move {
+            run_bb_futures_variant(
+                index,
+                variants.len(),
+                variant,
+                client,
+                cache,
+                resolver,
+                batches,
+                prior_sessions,
+                vix_sessions,
+                blocked,
+                underlying,
+                lot_size,
+                starting_capital,
+                start,
+                end,
+                runs_dir,
+            )
+            .await
+        }
+    });
+    let mut tasks = futures_util::stream::iter(tasks).buffer_unordered(VARIANT_CONCURRENCY);
+    let mut first_error = None;
+    while let Some(outcome) = tasks.next().await {
+        match outcome {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+
+    outcomes.sort_by(|left, right| right.total_return_pct.total_cmp(&left.total_return_pct));
+    write_bb_futures_sweep_summary(
+        &runs_dir,
+        start,
+        end,
+        underlying,
+        starting_capital,
+        &outcomes,
+    )?;
+    Ok(outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bb_futures_variant(
+    index: usize,
+    total: usize,
+    variant: VariantSpec,
+    client: IndstocksClient,
+    cache: DeltaCandleCache,
+    resolver: InstrumentResolver,
+    batches: Arc<Vec<CandleBatch>>,
+    prior_sessions: BTreeMap<NaiveDate, (f64, f64, f64)>,
+    vix_sessions: BTreeMap<NaiveDate, f64>,
+    blocked: BTreeSet<NaiveDate>,
+    underlying: String,
+    lot_size: i64,
+    starting_capital: f64,
+    start: NaiveDate,
+    end: NaiveDate,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    println!("[{}/{}] {}", index + 1, total, variant.name);
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let batches = futures_util::stream::iter(batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = TradetronOptionsStrategy {
+        signal: TradetronBbFutures::new(variant.params),
+        underlying_key: underlying.clone(),
+        lot_size,
+        prior_sessions,
+        vix_sessions,
+        blocked,
+    };
+    let mut events = Box::pin(run_streaming_with_options(
+        batches, strategy, config, executor,
+    ));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| format!("{} ended without a result", variant.name))?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let clean = variant
+        .name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    let run_id = format!("bbv1-{clean}-{}-{index}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "interval": "1minute",
+        "signal_interval": "5minute",
+        "starting_capital": starting_capital,
+        "execution": "5m-resampled-futures-signals/nifty-index-options",
+        "donchian_lookback": "previous_period_excluding_signal_bar",
+        "params": variant.params,
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(
+            &run_id,
+            &result.portfolio,
+            &metrics,
+            BB_FUTURES_STRATEGY,
+            config_json,
+            monte_carlo.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+    println!(
+        "    return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics
+            .profit_factor
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: variant.name,
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_proxy_v2_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions =
+        daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?;
+    let vix_sessions =
+        daily_close_by_date(&client, cache.clone(), "INDIA VIX", history_start, end).await?;
+    let resolver =
+        InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let batches = cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+        .await
+        .map_err(|error| error.to_string())?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let params = ProxyV2Params::default();
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(batches.into_iter().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, underlying, resolver);
+    let strategy = ProxyV2Strategy {
+        signal: ProxyV2::new(params),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        prior_sessions,
+        vix_sessions,
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "proxy v2 ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("proxy-v2-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "interval": "1minute",
+        "signal_interval": "5minute",
+        "starting_capital": starting_capital,
+        "execution": "proxy-v2/futures-signals/nifty-atm-options",
+        "params": params,
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(
+            &run_id,
+            &result.portfolio,
+            &metrics,
+            PROXY_V2_STRATEGY,
+            config_json,
+            monte_carlo.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+    println!(
+        "    return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics
+            .profit_factor
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "proxy_v2".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_liquidity_sweep_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let resolver =
+        InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let batches = cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+        .await
+        .map_err(|error| error.to_string())?
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let params = LiquiditySweepParams::default();
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(batches.into_iter().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, underlying, resolver);
+    let strategy = LiquiditySweepStrategy {
+        signal: LiquiditySweep::new(params),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "liquidity sweep ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("liquidity-sweep-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "interval": "1minute",
+        "signal_interval": "5minute",
+        "starting_capital": starting_capital,
+        "execution": "liquidity-sweep/futures-signals/nifty-atm-ce",
+        "params": params,
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(
+            &run_id,
+            &result.portfolio,
+            &metrics,
+            LIQUIDITY_SWEEP_STRATEGY,
+            config_json,
+            monte_carlo.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
+    println!(
+        "    return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics
+            .profit_factor
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "liquidity_sweep".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IfvgVariant {
+    Spot5m,
+    Spot1m,
+    Fut5m,
+    Fut1m,
+}
+
+impl IfvgVariant {
+    pub fn all() -> Vec<Self> {
+        vec![Self::Spot5m, Self::Spot1m, Self::Fut5m, Self::Fut1m]
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot5m => "ifvg_spot_5m",
+            Self::Spot1m => "ifvg_spot_1m",
+            Self::Fut5m => "ifvg_fut_5m",
+            Self::Fut1m => "ifvg_fut_1m",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Vec<Self>, String> {
+        match raw {
+            "all" => Ok(Self::all()),
+            "spot-5m" | "ifvg_spot_5m" => Ok(vec![Self::Spot5m]),
+            "spot-1m" | "ifvg_spot_1m" => Ok(vec![Self::Spot1m]),
+            "fut-5m" | "ifvg_fut_5m" => Ok(vec![Self::Fut5m]),
+            "fut-1m" | "ifvg_fut_1m" => Ok(vec![Self::Fut1m]),
+            other => Err(format!("unknown ifvg variant: {other}")),
+        }
+    }
+
+    pub fn uses_futures(self) -> bool {
+        matches!(self, Self::Fut5m | Self::Fut1m)
+    }
+
+    pub fn params(self) -> IfvgSweepParams {
+        match self {
+            Self::Spot5m | Self::Fut5m => IfvgSweepParams::swing_5m(),
+            Self::Spot1m | Self::Fut1m => IfvgSweepParams::htf_1m(),
+        }
+    }
+}
+
+pub async fn run_ifvg_sweep_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    variants: &[IfvgVariant],
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let resolver =
+        InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+
+    let need_spot = variants.iter().any(|v| !v.uses_futures());
+    let need_fut = variants.iter().any(|v| v.uses_futures());
+
+    let spot_batches = if need_spot {
+        Some(Arc::new(
+            cached_index_range(&client, cache.clone(), underlying, "1minute", start, end)
+                .await
+                .map_err(|error| error.to_string())?
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|error| error.to_string())?,
+        ))
+    } else {
+        None
+    };
+
+    let fut_batches = if need_fut {
+        Some(Arc::new(
+            cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+                .await
+                .map_err(|error| error.to_string())?
+                .try_collect::<Vec<_>>()
+                .await
+                .map_err(|error| error.to_string())?,
+        ))
+    } else {
+        None
+    };
+
+    let tasks = variants.iter().copied().map(|variant| {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = resolver.clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let batches = if variant.uses_futures() {
+            fut_batches.clone().expect("fut batches loaded")
+        } else {
+            spot_batches.clone().expect("spot batches loaded")
+        };
+        async move {
+            let params = variant.params();
+            let config = BacktestConfig {
+                starting_capital,
+                cost_model: IndianCostModel::default(),
+                ..BacktestConfig::default()
+            };
+            let stream = futures_util::stream::iter(
+                batches.iter().cloned().map(Ok::<_, IndstocksError>),
+            );
+            let executor =
+                IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = IfvgSweepStrategy {
+                signal: IfvgSweep::new(params),
+                underlying_key: underlying.clone(),
+                lot_size,
+            };
+            let mut events =
+                Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await {
+                match event.map_err(|error| error.to_string())? {
+                    BacktestEvent::Progress(_) => {}
+                    BacktestEvent::Completed(result) => completed = Some(result),
+                }
+            }
+            let result =
+                completed.ok_or_else(|| format!("{} ended without a result", variant.as_str()))?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo =
+                run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("{}-{}", variant.as_str(), Utc::now().timestamp());
+            let config_json = json!({
+                "start_date": start.to_string(),
+                "end_date": end.to_string(),
+                "underlying": underlying,
+                "signal_source": if variant.uses_futures() { "futures" } else { "spot" },
+                "interval": "1minute",
+                "starting_capital": starting_capital,
+                "variant": variant.as_str(),
+                "params": params,
+            });
+            let path = bhav_output::ResultWriter::new(runs_dir)
+                .write_full(
+                    &run_id,
+                    &result.portfolio,
+                    &metrics,
+                    IFVG_SWEEP_STRATEGY,
+                    config_json,
+                    monte_carlo.as_ref(),
+                )
+                .map_err(|error| error.to_string())?;
+            println!(
+                "  {:<14} return {:>7.2}%  dd {:>6.2}%  pf {:>5}  win {:>5.1}%  trades {:>4}  path {}",
+                variant.as_str(),
+                metrics.total_return_pct,
+                metrics.max_drawdown_pct,
+                metrics
+                    .profit_factor
+                    .map(|value| format!("{value:.2}"))
+                    .unwrap_or_else(|| "inf".into()),
+                metrics.win_rate_pct,
+                metrics.total_trades,
+                path.display(),
+            );
+            Ok::<VariantOutcome, String>(VariantOutcome {
+                name: variant.as_str().into(),
+                total_return_pct: metrics.total_return_pct,
+                max_drawdown_pct: metrics.max_drawdown_pct,
+                profit_factor: metrics.profit_factor,
+                win_rate_pct: metrics.win_rate_pct,
+                total_trades: metrics.total_trades,
+                ending_equity: metrics.ending_equity,
+                result_path: path.display().to_string(),
+            })
+        }
+    });
+
+    let mut outcomes = futures_util::stream::iter(tasks)
+        .buffer_unordered(VARIANT_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+pub async fn run_tradetron_sweep_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let resolver =
+        InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let vix_start = start
+        .checked_sub_days(Days::new(45))
+        .ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions =
+        Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let specs = vec![
+        ("tt_sweep_opt", TradetronSweepParams::sweep_opt()),
+        ("tt_fvg_opt", TradetronSweepParams::fixed_fvg_opt()),
+    ];
+
+    let sweep_tasks = specs.into_iter().map(|(name, params)| {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = resolver.clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let batches = fut_batches.clone();
+        async move {
+            let config = BacktestConfig {
+                starting_capital,
+                cost_model: IndianCostModel::default(),
+                ..BacktestConfig::default()
+            };
+            let stream = futures_util::stream::iter(
+                batches.iter().cloned().map(Ok::<_, IndstocksError>),
+            );
+            let executor =
+                IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = TradetronSweepStrategy {
+                signal: TradetronSweep::new(params),
+                underlying_key: underlying.clone(),
+                lot_size,
+                vix_sessions: (*vix_sessions).clone(),
+                last_trade_count: 0,
+            };
+            let mut events =
+                Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await {
+                match event.map_err(|error| error.to_string())? {
+                    BacktestEvent::Progress(_) => {}
+                    BacktestEvent::Completed(result) => completed = Some(result),
+                }
+            }
+            let result = completed.ok_or_else(|| format!("{name} ended without a result"))?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo =
+                run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("{name}-{}", Utc::now().timestamp());
+            let config_json = json!({
+                "start_date": start.to_string(),
+                "end_date": end.to_string(),
+                "underlying": underlying,
+                "starting_capital": starting_capital,
+                "variant": name,
+                "params": params,
+            });
+            let path = bhav_output::ResultWriter::new(runs_dir)
+                .write_full(
+                    &run_id,
+                    &result.portfolio,
+                    &metrics,
+                    TRADETRON_SWEEP_STRATEGY,
+                    config_json,
+                    monte_carlo.as_ref(),
+                )
+                .map_err(|error| error.to_string())?;
+            println!(
+                "  {:<16} return {:>7.2}%  dd {:>6.2}% (₹{:.0})  pf {:>5}  win {:>5.1}%  trades {:>4}  path {}",
+                name,
+                metrics.total_return_pct,
+                metrics.max_drawdown_pct,
+                metrics.max_drawdown_amount,
+                metrics
+                    .profit_factor
+                    .map(|value| format!("{value:.2}"))
+                    .unwrap_or_else(|| "inf".into()),
+                metrics.win_rate_pct,
+                metrics.total_trades,
+                path.display(),
+            );
+            Ok::<VariantOutcome, String>(VariantOutcome {
+                name: name.into(),
+                total_return_pct: metrics.total_return_pct,
+                max_drawdown_pct: metrics.max_drawdown_pct,
+                profit_factor: metrics.profit_factor,
+                win_rate_pct: metrics.win_rate_pct,
+                total_trades: metrics.total_trades,
+                ending_equity: metrics.ending_equity,
+                result_path: path.display().to_string(),
+            })
+        }
+    });
+
+    let bb_veto_fut = async {
+        let variants = vec![default_bb_futures_variants()
+            .into_iter()
+            .find(|v| v.name == "exit_80_140_veto")
+            .ok_or_else(|| "missing exit_80_140_veto".to_owned())?];
+        let mut res = run_bb_futures_sweep(
+            token,
+            start,
+            end,
+            starting_capital,
+            underlying,
+            &variants,
+            runs_dir.clone(),
+        )
+        .await?;
+        Ok::<VariantOutcome, String>(res.remove(0))
+    };
+
+    let (mut outcomes, bb_outcome) = tokio::try_join!(
+        futures_util::stream::iter(sweep_tasks)
+            .buffer_unordered(2)
+            .try_collect::<Vec<_>>(),
+        bb_veto_fut,
+    )?;
+    outcomes.push(bb_outcome);
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+// --- New approach run functions ---
+
+pub async fn run_hybrid_sweep_trend_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = HybridSweepTrendStrategy {
+        signal: HybridSweepTrend::new(HybridSweepTrendParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "hybrid_sweep_trend ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("hybrid_sweep_trend-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "hybrid_sweep_trend",
+        "params": HybridSweepTrendParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_hybrid_sweep_trend", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  hybrid_sweep_trend return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "hybrid_sweep_trend".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_mean_rev_vol_breakout_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = MeanRevVolBreakoutStrategy {
+        signal: MeanRevVolBreakout::new(MeanRevVolBreakoutParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "mean_rev_vol_breakout ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("mean_rev_vol_breakout-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "mean_rev_vol_breakout",
+        "params": MeanRevVolBreakoutParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_mean_rev_vol_breakout", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  mean_rev_vol_breakout return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "mean_rev_vol_breakout".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_mtf_confluence_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = MtFConfluenceStrategy {
+        signal: MtFConfluence::new(MtFConfluenceParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "mtf_confluence ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("mtf_confluence-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "mtf_confluence",
+        "params": MtFConfluenceParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_mtf_confluence", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  mtf_confluence return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "mtf_confluence".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_enhanced_bb_pivot_st_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions = daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?;
+    let vix_sessions = daily_close_by_date(&client, cache.clone(), "INDIA VIX", history_start, end).await?;
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let expiries = resolver.expiries().await.map_err(|error| error.to_string())?.to_vec();
+    let blocked = blocked_monthly_expiry_dates_from(&expiries, start, end);
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = EnhancedBbPivotStStrategy {
+        signal: EnhancedBbPivotSt::new(EnhancedBbPivotStParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        prior_sessions,
+        vix_sessions,
+        blocked,
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "enhanced_bb_pivot_st ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("enhanced_bb_pivot_st-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "enhanced_bb_pivot_st",
+        "params": EnhancedBbPivotStParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_enhanced_bb_pivot_st", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  enhanced_bb_pivot_st return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "enhanced_bb_pivot_st".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_all_new_approaches_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    let resolver = Arc::new(InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?);
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions = Arc::new(daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?);
+    let expiries = resolver.expiries().await.map_err(|error| error.to_string())?.to_vec();
+    let blocked = Arc::new(blocked_monthly_expiry_dates_from(&expiries, start, end));
+
+    // Run each strategy as a separate task with proper types
+    let handle1 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = HybridSweepTrendStrategy { signal: HybridSweepTrend::new(HybridSweepTrendParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "hybrid_sweep_trend ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("hybrid_sweep_trend-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "hybrid_sweep_trend", "params": HybridSweepTrendParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_hybrid_sweep_trend", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  hybrid_sweep_trend      return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "hybrid_sweep_trend".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle2 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = MeanRevVolBreakoutStrategy { signal: MeanRevVolBreakout::new(MeanRevVolBreakoutParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "mean_rev_vol_breakout ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("mean_rev_vol_breakout-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "mean_rev_vol_breakout", "params": MeanRevVolBreakoutParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_mean_rev_vol_breakout", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  mean_rev_vol_breakout   return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "mean_rev_vol_breakout".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle3 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = MtFConfluenceStrategy { signal: MtFConfluence::new(MtFConfluenceParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "mtf_confluence ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("mtf_confluence-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "mtf_confluence", "params": MtFConfluenceParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_mtf_confluence", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  mtf_confluence          return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "mtf_confluence".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle4 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        let prior_sessions = prior_sessions.clone();
+        let blocked = blocked.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = EnhancedBbPivotStStrategy { signal: EnhancedBbPivotSt::new(EnhancedBbPivotStParams::default()), underlying_key: underlying.clone(), lot_size, prior_sessions: (*prior_sessions).clone(), vix_sessions: (*vix_sessions).clone(), blocked: (*blocked).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "enhanced_bb_pivot_st ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("enhanced_bb_pivot_st-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "enhanced_bb_pivot_st", "params": EnhancedBbPivotStParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_enhanced_bb_pivot_st", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  enhanced_bb_pivot_st    return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "enhanced_bb_pivot_st".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let (r1, r2, r3, r4) = tokio::join!(handle1, handle2, handle3, handle4);
+    let mut outcomes = Vec::new();
+    for r in [r1, r2, r3, r4] {
+        match r {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("task join error: {e}")),
+        }
+    }
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+pub async fn run_orb_vwap_volume_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = OrbVwapVolumeStrategy {
+        signal: OrbVwapVolume::new(OrbVwapVolumeParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "orb_vwap_volume ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("orb_vwap_volume-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "orb_vwap_volume",
+        "params": OrbVwapVolumeParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_orb_vwap_volume", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  orb_vwap_volume return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "orb_vwap_volume".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_ema_adx_st_trend_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = EmaAdxStTrendStrategy {
+        signal: EmaAdxStTrend::new(EmaAdxStTrendParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "ema_adx_st_trend ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("ema_adx_st_trend-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "ema_adx_st_trend",
+        "params": EmaAdxStTrendParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_ema_adx_st_trend", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  ema_adx_st_trend return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "ema_adx_st_trend".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+pub async fn run_vwap_zscore_reversion_backtest(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<VariantOutcome, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let resolver = InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?;
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+
+    let config = BacktestConfig {
+        starting_capital,
+        cost_model: IndianCostModel::default(),
+        ..BacktestConfig::default()
+    };
+    let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+    let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+    let strategy = VwapZscoreReversionStrategy {
+        signal: VwapZscoreReversion::new(VwapZscoreReversionParams::default()),
+        underlying_key: underlying.to_owned(),
+        lot_size,
+        vix_sessions: (*vix_sessions).clone(),
+    };
+    let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        match event.map_err(|error| error.to_string())? {
+            BacktestEvent::Progress(_) => {}
+            BacktestEvent::Completed(result) => completed = Some(result),
+        }
+    }
+    let result = completed.ok_or_else(|| "vwap_zscore_reversion ended without a result".to_owned())?;
+    let metrics = compute_metrics(&result.portfolio);
+    let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+    let run_id = format!("vwap_zscore_reversion-{}", Utc::now().timestamp());
+    let config_json = json!({
+        "start_date": start.to_string(),
+        "end_date": end.to_string(),
+        "underlying": underlying,
+        "starting_capital": starting_capital,
+        "variant": "vwap_zscore_reversion",
+        "params": VwapZscoreReversionParams::default(),
+    });
+    let path = bhav_output::ResultWriter::new(runs_dir)
+        .write_full(&run_id, &result.portfolio, &metrics, "nifty_vwap_zscore_reversion", config_json, monte_carlo.as_ref())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "  vwap_zscore_reversion return {:.2}%  dd {:.2}%  pf {}  win {:.1}%  trades {}",
+        metrics.total_return_pct,
+        metrics.max_drawdown_pct,
+        metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()),
+        metrics.win_rate_pct,
+        metrics.total_trades,
+    );
+    Ok(VariantOutcome {
+        name: "vwap_zscore_reversion".into(),
+        total_return_pct: metrics.total_return_pct,
+        max_drawdown_pct: metrics.max_drawdown_pct,
+        profit_factor: metrics.profit_factor,
+        win_rate_pct: metrics.win_rate_pct,
+        total_trades: metrics.total_trades,
+        ending_equity: metrics.ending_equity,
+        result_path: path.display().to_string(),
+    })
+}
+
+/// Classic volume-structure tournament (champion comparison set).
+fn classic_variants() -> Vec<(&'static str, VolumeStructureParams)> {
+    // VS round 8: stair-ladder CE-14:00 fix + kNN stage-1 logging (env KNN_LOG).
+    vec![
+        ("o8_ctrl", { let mut p = VolumeStructureParams::default(); p.mode = EntryMode::ObvBreakout; p.reentry_cooldown_minutes = 20; p.trailing_trigger_r = 0.12; p }),
+        ("o8_noce14", { let mut p = VolumeStructureParams::default(); p.mode = EntryMode::ObvBreakout; p.reentry_cooldown_minutes = 20; p.trailing_trigger_r = 0.12; p.ce_entry_end_minute = 840; p }),
+    ]
+}
+
+/// Scalper tournament: 22 premium-band 80-100 variants from the approved spec matrix.
+fn scalper_variants() -> Vec<(&'static str, VolumeStructureParams)> {
+    fn base(mode: EntryMode, tp: f64, sl: f64, trig: f64, step: f64, hold: i64, cool: i64) -> VolumeStructureParams {
+        VolumeStructureParams {
+            mode, premium_min: 80.0, premium_max: 100.0,
+            option_tp_mult: tp, option_sl_mult: sl,
+            trailing_trigger_r: trig, trailing_step_pct: step,
+            max_hold_minutes: hold, reentry_cooldown_minutes: cool,
+            entry_start_minute: 570, entry_end_minute: 885,
+            vix_hard_cap: 100.0, vix_ratio_cap: 1.0e9,
+            ..Default::default()
+        }
+    }
+    vec![
+        ("sc_ema_ribbon_base", base(EntryMode::EmaRibbon, 1.03, 0.985, 0.01, 0.005, 10, 10)),
+        ("sc_ema_ribbon_vol", { let mut p = base(EntryMode::EmaRibbon, 1.03, 0.985, 0.01, 0.005, 10, 10); p.volume_filter_mult = 1.2; p }),
+        ("sc_ema_ribbon_tight", { let mut p = base(EntryMode::EmaRibbon, 1.025, 0.99, 0.01, 0.005, 5, 10); p.clv_min = 0.5; p }),
+        ("sc_vwap_pb_base", base(EntryMode::VwapPullback, 1.03, 0.985, 0.01, 0.005, 10, 10)),
+        ("sc_vwap_pb_body", { let mut p = base(EntryMode::VwapPullback, 1.04, 0.98, 0.02, 0.01, 15, 10); p.candle_body_ratio_min = 1.2; p }),
+        ("sc_orb_vwap_base", base(EntryMode::OrbVwap, 1.04, 0.98, 0.02, 0.01, 15, 10)),
+        ("sc_orb_vwap_vol", { let mut p = base(EntryMode::OrbVwap, 1.04, 0.98, 0.02, 0.01, 15, 10); p.volume_filter_mult = 1.3; p }),
+        ("sc_orb_retest", { let mut p = base(EntryMode::OrbVwap, 1.03, 0.985, 0.01, 0.005, 10, 10); p.orb_pullback = true; p }),
+        ("sc_vrev_base", base(EntryMode::VReversal, 1.03, 0.985, 0.01, 0.005, 10, 10)),
+        ("sc_vrev_vol", { let mut p = base(EntryMode::VReversal, 1.03, 0.985, 0.01, 0.005, 10, 10); p.volume_filter_mult = 1.5; p }),
+        ("sc_box_base", base(EntryMode::BoxBreak, 1.03, 0.985, 0.01, 0.005, 5, 10)),
+        ("sc_box_wick", { let mut p = base(EntryMode::BoxBreak, 1.03, 0.985, 0.01, 0.005, 5, 10); p.wick_anatomy = true; p }),
+        ("sc_pdh_base", base(EntryMode::PdhPdl, 1.04, 0.98, 0.02, 0.01, 15, 10)),
+        ("sc_pdh_ext", { let mut p = base(EntryMode::PdhPdl, 1.04, 0.98, 0.02, 0.01, 15, 10); p.ext_max_atr = 1.5; p }),
+        ("sc_ha_base", base(EntryMode::HaMomentum, 1.03, 0.985, 0.01, 0.005, 10, 10)),
+        ("sc_ha_tight", { let mut p = base(EntryMode::HaMomentum, 1.025, 0.99, 0.01, 0.005, 5, 10); p.clv_min = 0.5; p }),
+        ("sc_ema_ribbon_sl2", base(EntryMode::EmaRibbon, 1.04, 0.98, 0.02, 0.01, 15, 10)),
+        ("sc_orb_sl2", base(EntryMode::OrbVwap, 1.03, 0.985, 0.01, 0.005, 10, 10)),
+        ("sc_vwap_pb_cool", base(EntryMode::VwapPullback, 1.03, 0.985, 0.01, 0.005, 10, 5)),
+        ("sc_vrev_hold5", base(EntryMode::VReversal, 1.025, 0.99, 0.01, 0.005, 5, 10)),
+        ("sc_box_stack", { let mut p = base(EntryMode::BoxBreak, 1.03, 0.985, 0.01, 0.005, 10, 10); p.volume_filter_mult = 1.2; p.wick_anatomy = true; p.clv_min = 0.5; p }),
+        ("sc_orb_stack", { let mut p = base(EntryMode::OrbVwap, 1.04, 0.98, 0.02, 0.01, 15, 10); p.volume_filter_mult = 1.3; p.ext_max_atr = 1.5; p.candle_body_ratio_min = 1.2; p }),
+    ]
+}
+
+/// Volume-confirmed structure breakout tournament: MFI pullback / OBV breakout / HH-LL structure.
+pub async fn run_volume_structure_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    let resolver = Arc::new(InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?);
+
+    let variants = if std::env::var("VS_SET").as_deref() == Ok("scalpers") {
+        scalper_variants()
+    } else {
+        classic_variants()
+    };
+    let mut handles = Vec::new();
+    for (name, params) in variants {
+        handles.push(spawn_tune_variant(
+            name, fut_batches.clone(), client.clone(), cache.clone(), underlying.to_owned(),
+            (*resolver).clone(), lot_size, starting_capital, runs_dir.clone(), start, end, json!(params),
+            VolumeStructureStrategy {
+                signal: VolumeStructureBreakout::new(params),
+                underlying_key: underlying.to_owned(),
+                lot_size,
+                vix_sessions: (*vix_sessions).clone(),
+            },
+        ));
+    }
+    let joined = futures_util::future::join_all(handles).await;
+    let mut outcomes = Vec::new();
+    for r in joined {
+        match r {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("task join error: {e}")),
+        }
+    }
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+/// Run the 3 new non-BB indicator-combination strategies in parallel.
+pub async fn run_new_combos_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|error| error.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let fut_batches = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|error| error.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    let resolver = Arc::new(InstrumentResolver::new(client.clone(), underlying).map_err(|error| error.to_string())?);
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions = Arc::new(daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?);
+
+    let handle1 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = OrbVwapVolumeStrategy { signal: OrbVwapVolume::new(OrbVwapVolumeParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "orb_vwap_volume ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("orb_vwap_volume-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "orb_vwap_volume", "params": OrbVwapVolumeParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_orb_vwap_volume", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  orb_vwap_volume        return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "orb_vwap_volume".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle2 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = EmaAdxStTrendStrategy { signal: EmaAdxStTrend::new(EmaAdxStTrendParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "ema_adx_st_trend ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("ema_adx_st_trend-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "ema_adx_st_trend", "params": EmaAdxStTrendParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_ema_adx_st_trend", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  ema_adx_st_trend       return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "ema_adx_st_trend".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle3 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = VwapZscoreReversionStrategy { signal: VwapZscoreReversion::new(VwapZscoreReversionParams::default()), underlying_key: underlying.clone(), lot_size, vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "vwap_zscore_reversion ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("vwap_zscore_reversion-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "vwap_zscore_reversion", "params": VwapZscoreReversionParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_vwap_zscore_reversion", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  vwap_zscore_reversion  return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "vwap_zscore_reversion".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let handle4 = {
+        let client = client.clone();
+        let cache = cache.clone();
+        let resolver = (*resolver).clone();
+        let underlying = underlying.to_owned();
+        let runs_dir = runs_dir.clone();
+        let vix_sessions = vix_sessions.clone();
+        let prior_sessions = prior_sessions.clone();
+        let fut_batches = fut_batches.clone();
+        tokio::spawn(async move {
+            let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+            let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+            let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+            let strategy = GapGoStrategy { signal: GapAndGo::new(GapAndGoParams::default()), underlying_key: underlying.clone(), lot_size, prior_sessions: (*prior_sessions).clone(), vix_sessions: (*vix_sessions).clone() };
+            let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+            let mut completed = None;
+            while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+            let result = completed.ok_or_else(|| "gap_and_go ended without a result".to_owned())?;
+            let metrics = compute_metrics(&result.portfolio);
+            let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+            let run_id = format!("gap_and_go-{}", Utc::now().timestamp());
+            let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": "gap_and_go", "params": GapAndGoParams::default()});
+            let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, "nifty_gap_and_go", config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+            println!("  gap_and_go             return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+            Ok::<VariantOutcome, String>(VariantOutcome { name: "gap_and_go".into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+        })
+    };
+
+    let (r1, r2, r3, r4) = tokio::join!(handle1, handle2, handle3, handle4);
+    let mut outcomes = Vec::new();
+    for r in [r1, r2, r3, r4] {
+        match r {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("task join error: {e}")),
+        }
+    }
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tune_variant<S>(
+    name: &'static str,
+    fut_batches: Arc<Vec<CandleBatch>>,
+    client: IndstocksClient,
+    cache: DeltaCandleCache,
+    underlying: String,
+    resolver: InstrumentResolver,
+    _lot_size: i64,
+    starting_capital: f64,
+    runs_dir: PathBuf,
+    start: NaiveDate,
+    end: NaiveDate,
+    params_json: serde_json::Value,
+    strategy: S,
+) -> tokio::task::JoinHandle<Result<VariantOutcome, String>>
+where
+    S: Strategy + Send + 'static,
+{
+    tokio::spawn(async move {
+        let config = BacktestConfig { starting_capital, cost_model: IndianCostModel::default(), ..BacktestConfig::default() };
+        let stream = futures_util::stream::iter(fut_batches.iter().cloned().map(Ok::<_, IndstocksError>));
+        let executor = IndstocksOptionExecutor::with_resolver(client, cache, &underlying, resolver);
+        let mut events = Box::pin(run_streaming_with_options(stream, strategy, config, executor));
+        let mut completed = None;
+        while let Some(event) = events.next().await { match event.map_err(|e| e.to_string())? { BacktestEvent::Progress(_) => {}, BacktestEvent::Completed(r) => completed = Some(r) } }
+        let result = completed.ok_or_else(|| format!("{name} ended without a result"))?;
+        let metrics = compute_metrics(&result.portfolio);
+        let monte_carlo = run_monte_carlo(&result.portfolio, 1_000, DEFAULT_MONTE_CARLO_SEED, 0.5);
+        let run_id = format!("{name}-{}", Utc::now().timestamp());
+        let config_json = json!({"start_date": start.to_string(), "end_date": end.to_string(), "underlying": underlying, "starting_capital": starting_capital, "variant": name, "params": params_json});
+        let path = bhav_output::ResultWriter::new(runs_dir).write_full(&run_id, &result.portfolio, &metrics, &format!("nifty_{name}"), config_json, monte_carlo.as_ref()).map_err(|e| e.to_string())?;
+        println!("  {name:<22} return {:>7.2}%  dd {:>6.2}%  pf {}  win {:>5.1}%  trades {}", metrics.total_return_pct, metrics.max_drawdown_pct, metrics.profit_factor.map(|v| format!("{v:.2}")).unwrap_or_else(|| "inf".into()), metrics.win_rate_pct, metrics.total_trades);
+        Ok::<VariantOutcome, String>(VariantOutcome { name: name.into(), total_return_pct: metrics.total_return_pct, max_drawdown_pct: metrics.max_drawdown_pct, profit_factor: metrics.profit_factor, win_rate_pct: metrics.win_rate_pct, total_trades: metrics.total_trades, ending_equity: metrics.ending_equity, result_path: path.display().to_string() })
+    })
+}
+
+pub async fn run_tune_sweep_parallel(
+    token: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    starting_capital: f64,
+    underlying: &str,
+    runs_dir: PathBuf,
+) -> Result<Vec<VariantOutcome>, String> {
+    let client = IndstocksClient::new(token).map_err(|e| e.to_string())?;
+    let cache = DeltaCandleCache::new("cache/indstocks");
+    let lot_size = underlying_by_key(underlying)
+        .ok_or_else(|| format!("unsupported underlying: {underlying}"))?
+        .lot_size as i64;
+    let vix_start = start.checked_sub_days(Days::new(45)).ok_or_else(|| "start date underflow".to_owned())?;
+    let vix_sessions = Arc::new(daily_close_by_date(&client, cache.clone(), "INDIA VIX", vix_start, end).await?);
+    let fut_batches: Arc<Vec<CandleBatch>> = Arc::new(
+        cached_futures_range(&client, cache.clone(), underlying, "1minute", start, end)
+            .await
+            .map_err(|e| e.to_string())?
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let resolver = Arc::new(InstrumentResolver::new(client.clone(), underlying).map_err(|e| e.to_string())?);
+    let history_start = start.checked_sub_days(Days::new(40)).unwrap_or(start);
+    let prior_sessions = Arc::new(daily_futures_hlc_by_date(&client, cache.clone(), underlying, history_start, end).await?);
+    let expiries = resolver.expiries().await.map_err(|e| e.to_string())?.to_vec();
+    let blocked = Arc::new(blocked_monthly_expiry_dates_from(&expiries, start, end));
+
+    let mut handles = Vec::new();
+    // Fresh tournament phase 2: genuinely different channel/gate combos on original engine. Champion exits everywhere.
+    let base_fresh = || -> TradetronBbFuturesParams {
+        let mut p = TradetronBbFuturesParams::default();
+        p.stop_loss = 0.65; p.target = 1.80; p.trailing_stop = 0.08; p.max_hold_minutes = 15;
+        p.reentry_cooldown_minutes = 10; p.vix_multiplier = 1.05; p.entry_start_minute = 570; p.entry_end_minute = 900;
+        p
+    };
+    let variants: Vec<(&'static str, TradetronBbFuturesParams)> = vec![
+        ("f_don20", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 20; p }),
+        ("f_don40", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 40; p }),
+        ("f_kelt15", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Keltner; p.keltner_multiplier = 1.5; p }),
+        ("f_vwap", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Vwap; p }),
+        ("f_don20_adx", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 20; p.adx_period = 14; p.adx_threshold = 20.0; p }),
+        ("f_don20_atr", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 20; p.atr_period = 14; p.min_atr_pct = 0.002; p }),
+        ("f_don20_norsi", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 20; p.rsi_long = 0.0; p.rsi_short = 100.0; p }),
+        ("f_don20_noveto", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Donchian; p.donchian_period = 20; p.fake_breakout_veto = 0.0; p }),
+        ("f_kelt15_adx", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Keltner; p.keltner_multiplier = 1.5; p.adx_period = 14; p.adx_threshold = 20.0; p }),
+        ("f_vwap_adx", { let mut p = base_fresh(); p.channel_kind = ChannelKind::Vwap; p.adx_period = 14; p.adx_threshold = 20.0; p }),
+    ];
+    for (name, params) in variants {
+        handles.push(spawn_tune_variant(
+            name, fut_batches.clone(), client.clone(), cache.clone(), underlying.to_owned(),
+            (*resolver).clone(), lot_size, starting_capital, runs_dir.clone(), start, end, json!(params),
+            TradetronOptionsStrategy {
+                signal: TradetronBbFutures::new(params),
+                underlying_key: underlying.to_owned(),
+                lot_size,
+                prior_sessions: (*prior_sessions).clone(),
+                vix_sessions: (*vix_sessions).clone(),
+                blocked: (*blocked).clone(),
+            },
+        ));
+    }
+    let joined = futures_util::future::join_all(handles).await;
+    let mut outcomes = Vec::new();
+    for r in joined {
+        match r {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(format!("task join error: {e}")),
+        }
+    }
+    outcomes.sort_by(|a, b| b.total_return_pct.total_cmp(&a.total_return_pct));
+    Ok(outcomes)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BookComparison {
+    pub days: usize,
+    pub correlation: f64,
+    pub base_return_pct: f64,
+    pub fade_return_pct: f64,
+    pub base_sharpe: f64,
+    pub fade_sharpe: f64,
+    pub combined_return_pct: f64,
+    pub combined_max_drawdown_pct: f64,
+    pub combined_sharpe: f64,
+}
+
+fn load_equity(path: &str) -> Result<Vec<(DateTime<Utc>, f64)>, String> {
+    let path = FsPath::new(path);
+    let root = path.parent().ok_or("run path has no parent")?;
+    let run_id = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("run directory name is not UTF-8")?;
+    let artifacts = bhav_output::ResultWriter::new(root)
+        .read(run_id)
+        .map_err(|error| error.to_string())?;
+    Ok(artifacts.equity_curve)
+}
+
+fn daily_last_equity(equity: &[(DateTime<Utc>, f64)]) -> BTreeMap<NaiveDate, f64> {
+    let mut days = BTreeMap::new();
+    for (timestamp, value) in equity {
+        days.insert(timestamp.date_naive(), *value);
+    }
+    days
+}
+
+fn daily_pnl(days: &BTreeMap<NaiveDate, f64>, capital: f64) -> BTreeMap<NaiveDate, f64> {
+    let mut previous = capital;
+    let mut out = BTreeMap::new();
+    for (day, equity) in days {
+        out.insert(*day, equity - previous);
+        previous = *equity;
+    }
+    out
+}
+
+fn book_return_pct(days: &BTreeMap<NaiveDate, f64>, capital: f64) -> f64 {
+    days.values().last().map_or(0.0, |last| (last - capital) / capital * 100.0)
+}
+
+/// Same annualization as `bhav_engine::metrics` (per-minute bars, 252 × 375).
+fn sharpe_from_equity(equity: &[(DateTime<Utc>, f64)]) -> f64 {
+    let returns: Vec<f64> = equity
+        .windows(2)
+        .filter_map(|pair| {
+            let previous = pair[0].1;
+            (previous != 0.0).then_some((pair[1].1 - previous) / previous)
+        })
+        .collect();
+    if returns.is_empty() {
+        return 0.0;
+    }
+    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+    let deviation = (returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>()
+        / returns.len() as f64)
+        .sqrt();
+    if deviation == 0.0 {
+        0.0
+    } else {
+        mean / deviation * (252.0 * 375.0_f64).sqrt()
+    }
+}
+
+/// Daily P&L correlation plus a 50/50 combined book for two saved runs.
+pub fn compare_saved_runs(
+    base_path: &str,
+    fade_path: &str,
+    capital: f64,
+) -> Result<BookComparison, String> {
+    let base_equity = load_equity(base_path)?;
+    let fade_equity = load_equity(fade_path)?;
+    let base_days = daily_last_equity(&base_equity);
+    let fade_days = daily_last_equity(&fade_equity);
+    let base = daily_pnl(&base_days, capital);
+    let fade = daily_pnl(&fade_days, capital);
+
+    let dates: Vec<NaiveDate> = base
+        .keys()
+        .filter(|day| fade.contains_key(day))
+        .copied()
+        .collect();
+    let n = dates.len() as f64;
+    if n == 0.0 {
+        return Err("the two runs share no trading days".into());
+    }
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for day in &dates {
+        let x = base[day];
+        let y = fade[day];
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+    }
+    let (mx, my) = (sx / n, sy / n);
+    let covariance = sxy / n - mx * my;
+    let variance = |sum_sq: f64, mean: f64| sum_sq / n - mean * mean;
+    let (vx, vy) = (variance(sxx, mx), variance(syy, my));
+    let correlation = if vx > 0.0 && vy > 0.0 {
+        covariance / (vx.sqrt() * vy.sqrt())
+    } else {
+        0.0
+    };
+
+    let base_map: BTreeMap<DateTime<Utc>, f64> = base_equity.iter().copied().collect();
+    let fade_map: BTreeMap<DateTime<Utc>, f64> = fade_equity.iter().copied().collect();
+    let mut times: BTreeSet<DateTime<Utc>> = base_map.keys().copied().collect();
+    times.extend(fade_map.keys().copied());
+    let (mut last_base, mut last_fade) = (capital, capital);
+    let mut combined = Vec::with_capacity(times.len());
+    let mut peak = capital;
+    let mut max_drawdown_pct: f64 = 0.0;
+    for time in times {
+        if let Some(value) = base_map.get(&time) {
+            last_base = *value;
+        }
+        if let Some(value) = fade_map.get(&time) {
+            last_fade = *value;
+        }
+        let equity = 0.5 * last_base + 0.5 * last_fade;
+        peak = peak.max(equity);
+        if peak > 0.0 {
+            max_drawdown_pct = max_drawdown_pct.max((peak - equity) / peak * 100.0);
+        }
+        combined.push((time, equity));
+    }
+    let ending_equity = combined.last().map_or(capital, |(_, value)| *value);
+
+    Ok(BookComparison {
+        days: dates.len(),
+        correlation,
+        base_return_pct: book_return_pct(&base_days, capital),
+        fade_return_pct: book_return_pct(&fade_days, capital),
+        base_sharpe: sharpe_from_equity(&base_equity),
+        fade_sharpe: sharpe_from_equity(&fade_equity),
+        combined_return_pct: (ending_equity - capital) / capital * 100.0,
+        combined_max_drawdown_pct: max_drawdown_pct,
+        combined_sharpe: sharpe_from_equity(&combined),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1278,6 +5246,217 @@ mod tests {
     use futures_util::StreamExt;
 
     use super::*;
+
+    #[test]
+    fn scalper_variants_have_band_and_tight_exits() {
+        let variants = scalper_variants();
+        assert_eq!(variants.len(), 22);
+        let names: std::collections::BTreeSet<_> = variants.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), 22, "variant names must be unique");
+        for (name, p) in &variants {
+            assert_eq!(p.premium_min, 80.0, "{name}");
+            assert_eq!(p.premium_max, 100.0, "{name}");
+            assert!((1.02..=1.04).contains(&p.option_tp_mult), "{name} tp={}", p.option_tp_mult);
+            assert!((0.98..=0.99).contains(&p.option_sl_mult), "{name} sl={}", p.option_sl_mult);
+            assert_eq!(p.vix_hard_cap, 100.0, "{name}");
+            assert_eq!(p.entry_start_minute, 570, "{name}");
+            assert_eq!(p.entry_end_minute, 885, "{name}");
+        }
+    }
+
+    #[test]
+    fn default_sweep_contains_the_requested_variants() {
+        let variants = default_bb_futures_variants();
+        assert_eq!(variants.len(), 72);
+        assert_eq!(
+            variants
+                .iter()
+                .map(|variant| serde_json::to_string(&variant.params).unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            72
+        );
+        assert_eq!(
+            variants
+                .iter()
+                .map(|variant| variant.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "exit_80_140",
+                "exit_80_140_veto",
+                "fade_absorption",
+                "fade_absorption_novol",
+                "exit_85_135",
+                "exit_90_130",
+                "exit_75_125",
+                "exit_95_145",
+                "exit_80_150",
+                "tsl12",
+                "tsl10",
+                "tsl15",
+                "hold45",
+                "hold60",
+                "entry0830_1430",
+                "entry0825_1445",
+                "adx_adx20",
+                "ema200_entry",
+                "keltner_breakout",
+                "vwap_breakout",
+                "donchian_breakout",
+                "vol_spike_filter",
+                "bb_adx",
+                "adx_vwap",
+                "keltner_adx",
+                "donchian55",
+                "vwap_adx",
+                "volume_adx",
+                "ema200_adx",
+                "tsl08_adx",
+                "hold90",
+                "entry1115",
+                "bb_adx_volume",
+                "keltner_hold90",
+                "keltner_hold60",
+                "keltner_adx20_hold90",
+                "keltner_adx25_hold90",
+                "keltner_rsi65_hold90",
+                "keltner_rsi65",
+                "keltner_exit80_140_hold90",
+                "keltner_narrow_hold90",
+                "keltner_narrow_rsi65",
+                "bb_hold90_entry0915",
+                "bb_hold90_cutoff1515",
+                "bb_hold90_cutoff1530",
+                "bb_hold90_0900_1515",
+                "keltner_exit80_140_hold90_rsi75",
+                "keltner_exit80_140_hold90_rsi80",
+                "keltner_exit80_140_hold90_tsl12",
+                "bb_hold90_entry0915_dev18",
+                "bb_hold90_entry0915_dev19",
+                "bb_hold90_entry0915_period18",
+                "bb_hold90_entry0915_dev18_rsi75",
+                "bb_hold90_entry0915_dev19_rsi75",
+                "bb_hold120_entry0915_dev18",
+                "bb_hold90_entry0915_p16_d18",
+                "bb_hold90_entry0915_p17_d18",
+                "bb_hold90_entry0915_p16_d19",
+                "bb_hold90_entry0915_p16_d17",
+                "bb_hold90_entry0915_p15_d18",
+                "bb_hold90_entry0915_p17_d19",
+                "bb_hold90_entry0915_p16_d16",
+                "bb_hold90_entry0915_p16_d165",
+                "bb_hold90_entry0915_p15_d17",
+                "bb_hold90_entry0915_p17_d17",
+                "bb_hold90_entry0915_p15_d16",
+                "bb_hold90_entry0915_p14_d18",
+                "bb_hold90_entry0915_p14_d16",
+                "bb_hold90_entry0915_p14_d17",
+                "bb_hold90_entry0915_p15_d15",
+                "bb_hold90_entry0915_p16_d155",
+                "bb_hold90_entry0915_p17_d16",
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_resume_reuses_a_saved_result_only_for_the_same_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let run_dir = directory.path().join("bbv1-saved");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let params = TradetronBbFuturesParams::default();
+        std::fs::write(
+            run_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "strategy": BB_FUTURES_STRATEGY,
+                "config": {
+                    "start_date": "2025-04-01",
+                    "end_date": "2026-10-29",
+                    "underlying": "NSE_INDEX|Nifty 50",
+                    "starting_capital": 500000.0,
+                    "params": params,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            run_dir.join("metrics.json"),
+            serde_json::to_vec(&json!({
+                "total_return_pct": 8.5,
+                "max_drawdown_pct": 1.9,
+                "profit_factor": 1.5,
+                "win_rate_pct": 52.0,
+                "total_trades": 281,
+                "ending_equity": 542500.0,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let start = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 10, 29).unwrap();
+        let variant = VariantSpec {
+            name: "saved".into(),
+            params,
+        };
+        let outcome = existing_variant_outcome(
+            directory.path(),
+            start,
+            end,
+            "NSE_INDEX|Nifty 50",
+            500000.0,
+            &variant,
+        )
+        .unwrap();
+        assert_eq!(outcome.total_return_pct, 8.5);
+        assert_eq!(outcome.name, "saved");
+        assert!(
+            existing_variant_outcome(
+                directory.path(),
+                start,
+                end.succ_opt().unwrap(),
+                "NSE_INDEX|Nifty 50",
+                500000.0,
+                &variant,
+            )
+            .is_none()
+        );
+        let stale_dir = directory.path().join("bbv1-stale-donchian");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let donchian_params = TradetronBbFuturesParams {
+            channel_kind: ChannelKind::Donchian,
+            ..params
+        };
+        std::fs::write(
+            stale_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "strategy": BB_FUTURES_STRATEGY,
+                "config": {
+                    "start_date": "2025-04-01",
+                    "end_date": "2026-10-29",
+                    "underlying": "NSE_INDEX|Nifty 50",
+                    "starting_capital": 500000.0,
+                    "params": donchian_params,
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::copy(run_dir.join("metrics.json"), stale_dir.join("metrics.json")).unwrap();
+        assert!(
+            existing_variant_outcome(
+                directory.path(),
+                start,
+                end,
+                "NSE_INDEX|Nifty 50",
+                500000.0,
+                &VariantSpec {
+                    name: "donchian".into(),
+                    params: donchian_params,
+                },
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn cache_coverage_requires_every_calendar_date_in_a_provider_window() {
@@ -1376,6 +5555,21 @@ mod tests {
         let artifacts = writer.read("stream-smoke").unwrap();
         assert_eq!(artifacts.trades.len(), 1);
         assert_eq!(artifacts.metrics.total_trades, 1);
+    }
+
+    #[test]
+    fn daily_pnl_turns_equity_into_per_day_changes() {
+        let day = |d| NaiveDate::from_ymd_opt(2025, 4, d).unwrap();
+        let days = BTreeMap::from([
+            (day(1), 505_000.0),
+            (day(2), 502_000.0),
+            (day(3), 510_000.0),
+        ]);
+        let pnl = daily_pnl(&days, 500_000.0);
+        assert_eq!(pnl[&day(1)], 5_000.0);
+        assert_eq!(pnl[&day(2)], -3_000.0);
+        assert_eq!(pnl[&day(3)], 8_000.0);
+        assert!((book_return_pct(&days, 500_000.0) - 2.0).abs() < 1e-9);
     }
 
     fn candle(timestamp: &str, price: f64) -> Candle {
