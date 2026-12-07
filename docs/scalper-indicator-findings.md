@@ -188,6 +188,52 @@ No rule is profitable in all six buckets. The two families fail in opposite
 places: the body/ATR/time family loses in high VIX, the PE/hold family loses in
 calm VIX (VIX 10-11).
 
+## VIX 10 to 15: profitable under every surviving rule
+
+The bucket breakdown above shows the only failure is VIX 15-18. Restricted to
+VIX 10-15, all four surviving rules are profitable. Ranking them by
+out-of-sample profit factor:
+
+| rule | OOS n | OOS WR% | OOS net Rs | OOS PF | full-window PF |
+|---|---|---|---|---|---|
+| **R4** body∈[0.25,0.75) + exclude 9h + hold 5-15m + PE | 4,175 | 59.9 | 23,49,971 | **3.22** | **3.01** |
+| R3 body≥0.5 + ATR∈[0.5,2.0) + VWAP≥2% + exclude 9-12h | 6,064 | 55.7 | 23,20,092 | 2.47 | 1.98 |
+| R2 R3 with VWAP≥0.5% | 6,181 | 55.4 | 23,37,344 | 2.46 | 1.94 |
+| R1 body≥0.5 + ATR∈[0.5,2.0) + exclude 9-12h | 7,267 | 54.4 | 24,29,996 | 2.35 | 1.80 |
+
+R4 is the only rule that clears PF 1.2 in **every** VIX bucket from 10 to 15
+on the full window:
+
+| bucket | n | WR% | net Rs | PF |
+|---|---|---|---|---|
+| 10-11 | 1,714 | 53.5 | 8,19,139 | 3.44 |
+| 11-12 | 3,672 | 51.6 | 6,52,466 | 1.66 |
+| 12-13 | 1,412 | 60.5 | 7,04,235 | 3.30 |
+| 13-14 | 945 | 72.4 | 4,14,126 | 2.97 |
+| 14-15 | 972 | 59.0 | 17,26,348 | 6.68 |
+
+R4 in plain terms: the entry candle's body must be between 25% and 75% of its
+range (neither a doji nor a marubozu), no trades in the 9:00 hour, only trades
+that live 5-15 minutes, and PE options only.
+
+### The caveat that matters most
+
+The same four rules applied to the **seven new scalper modes** are not
+profitable. Restricted to VIX 10-15 and to EmaRibbon, VwapPullback, OrbVwap,
+VReversal, BoxBreak, PdhPdl and HaMomentum:
+
+| rule | in-sample | out-of-sample |
+|---|---|---|
+| R1 body+atr+time | −₹59,831, PF 0.72 | −₹32,270, PF 0.67 |
+| R3 R1+vwap≥2.0 | −₹17,312, PF 0.85 | −₹29,316, PF 0.51 |
+| R4 body+time+PE | +₹1,520, PF 1.21 (n=79) | −₹571, PF 0.70 (n=44) |
+
+The profitable VIX 10-15 edge therefore comes from the **legacy ObvBreakout and
+Bollinger-band strategy family**, not from the newly built scalper modes. The
+filters describe *when* to take a trade that already has an edge; they do not
+supply the edge. On the new modes R4 produces 79 in-sample and 44
+out-of-sample trades, which is not a statistically meaningful sample.
+
 ## What this means
 
 1. **The ₹80-100 premium band with a 2-4% target and 1-2% stop is not the
