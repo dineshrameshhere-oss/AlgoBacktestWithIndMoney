@@ -216,8 +216,10 @@ impl VolumeStructureBreakout {
         let vols: Vec<f64> = self.bars_5m.iter().map(|b| b.volume as f64).collect();
         let close = *closes.last().unwrap();
         let prev_close = closes[closes.len() - 2];
+        let open_cur = *self.opens_5m.last().unwrap_or(&close);
+        let open_prev = if self.opens_5m.len() >= 2 { self.opens_5m[self.opens_5m.len() - 2] } else { prev_close };
 
-        let (long_sig, short_sig) = match self.params.mode {
+        let (mut long_sig, mut short_sig) = match self.params.mode {
             EntryMode::MfiPullback => {
                 let mfi = mfi_series(&highs, &lows, &closes, &vols, self.params.mfi_period);
                 if mfi.len() < 2 { return TradetronAction::Hold; }
@@ -388,8 +390,37 @@ impl VolumeStructureBreakout {
                     (close > pdh && prev_close <= pdh, close < pdl && prev_close >= pdl),
                 _ => (false, false), // first session: no previous day yet
             },
-            EntryMode::HaMomentum => (false, false), // implemented in Task 4
+            EntryMode::HaMomentum => {
+                let n = self.bars_5m.len();
+                let (Some(et), Some(etp)) = (ema_last(&closes, self.params.ema_trend_period),
+                    ema_last(&closes[..n - 1], self.params.ema_trend_period))
+                else { return TradetronAction::Hold };
+                // Heikin-Ashi proxy: HA close = (O+H+L+C)/4, HA open = previous (HA open + HA close)/2.
+                let mut ha_open = (self.opens_5m[0] + self.bars_5m[0].high + self.bars_5m[0].low + self.bars_5m[0].close) / 4.0;
+                let mut ha_closes = Vec::with_capacity(n);
+                let mut ha_opens = Vec::with_capacity(n);
+                for i in 0..n {
+                    let b = &self.bars_5m[i];
+                    let o = if i == 0 { self.opens_5m[0] } else { self.opens_5m[i] };
+                    let hc = (o + b.high + b.low + b.close) / 4.0;
+                    ha_opens.push(ha_open); ha_closes.push(hc);
+                    ha_open = (ha_open + hc) / 2.0;
+                }
+                let streak = self.params.ha_streak_min;
+                let bull = (n - streak..n).all(|i| ha_closes[i] > ha_opens[i]);
+                let bear = (n - streak..n).all(|i| ha_closes[i] < ha_opens[i]);
+                (bull && close > et && et > etp && close > prev_close,
+                 bear && close < et && et < etp && close < prev_close)
+            }
         };
+
+        // Scalper modes share the anti-bait gates; classic modes keep their original behavior.
+        if matches!(self.params.mode, EntryMode::EmaRibbon | EntryMode::VwapPullback | EntryMode::OrbVwap
+            | EntryMode::VReversal | EntryMode::BoxBreak | EntryMode::PdhPdl | EntryMode::HaMomentum) {
+            scalper_gates(&self.params, &mut long_sig, &mut short_sig,
+                *highs.last().unwrap(), *lows.last().unwrap(), close, prev_close,
+                open_cur, open_prev, &highs, &lows, &closes, &vols, minute, &self.bars_5m, &self.opens_5m);
+        }
 
         if (long_sig || short_sig) && std::env::var("VS_DEBUG").as_deref() == Ok("1") { eprintln!("VS SIGNAL {} mode={:?} m={} long={}", bar.trading_date, self.params.mode, minute, long_sig); }
         if long_sig || short_sig {
@@ -522,6 +553,50 @@ fn update_trailing(params: &VolumeStructureParams, trade: &mut ActiveTrade, pos:
     None
 }
 
+/// Anti-bait gates shared by the scalper entry modes. Port of the ObvBreakout inline gates;
+/// the ObvBreakout arm itself is untouched.
+fn scalper_gates(
+    params: &VolumeStructureParams, long: &mut bool, short: &mut bool,
+    bar_h: f64, bar_l: f64, close: f64, prev_close: f64,
+    open_cur: f64, open_prev: f64, highs: &[f64], lows: &[f64],
+    closes: &[f64], vols: &[f64], minute: u32, bars_5m: &[FiveMinuteBar], opens_5m: &[f64],
+) {
+    if params.volume_filter_mult > 0.0 && vols.len() >= 20 {
+        let vs = vols[vols.len() - 20..].iter().sum::<f64>() / 20.0;
+        let vol_ok = vols[vols.len() - 1] > vs * params.volume_filter_mult;
+        *long &= vol_ok; *short &= vol_ok;
+    }
+    let clv = if bar_h > bar_l { ((close - bar_l) - (bar_h - close)) / (bar_h - bar_l) } else { 0.0 };
+    if params.clv_min > 0.0 {
+        *long &= clv >= params.clv_min;
+        *short &= clv <= -params.clv_min;
+    }
+    if params.ext_max_atr > 0.0 {
+        if let (Some(a), Some(v)) = (atr(highs, lows, closes, 14), vwap(bars_5m)) {
+            if a > 0.0 {
+                let ext = (close - v) / a;
+                *long &= ext <= params.ext_max_atr;
+                *short &= -ext <= params.ext_max_atr;
+            }
+        }
+    }
+    if minute > params.ce_entry_end_minute { *long = false; }
+    if params.candle_body_ratio_min > 0.0 && opens_5m.len() >= 2 {
+        let body = (close - open_cur).abs();
+        let prev_body = (prev_close - open_prev).abs();
+        if prev_body > 1e-9 {
+            *long &= body >= params.candle_body_ratio_min * prev_body;
+            *short &= body >= params.candle_body_ratio_min * prev_body;
+        }
+    }
+    if params.wick_anatomy && opens_5m.len() >= 1 {
+        let upper = bar_h - open_cur.max(close);
+        let lower = open_cur.min(close) - bar_l;
+        *long &= upper < lower;
+        *short &= upper > lower;
+    }
+}
+
 fn check_exits(params: &VolumeStructureParams, trade: &ActiveTrade, pos: &TradetronPositionView, minute: u32) -> Option<&'static str> {
     let m = pos.mark_price;
     if !m.is_finite() || m <= 0.0 || trade.entry_premium == 0.0 { return None; }
@@ -555,6 +630,50 @@ mod tests {
         let p = VolumeStructureParams::default();
         assert!(p.option_sl_mult < 1.0 && p.option_tp_mult > 1.5);
         assert_eq!(p.max_hold_minutes, 15);
+    }
+
+    #[test]
+    fn ha_streak_fires_in_uptrend() {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::HaMomentum, ha_streak_min: 3, ..Default::default() });
+        s.start_session(date, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let close = 100.0 + (m - 555) as f64 * 0.5;
+            let bar = StrategyBar { trading_date: date,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: close - 0.3,
+                    high: close + 0.5, low: close - 1.0, close, volume: 1000 },
+                instrument: "TEST".to_owned() };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
+        }
+        assert!(entered, "HaMomentum should fire after a 3-bar HA streak in an uptrend");
+    }
+
+    #[test]
+    fn clv_gate_blocks_weak_close() {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::BoxBreak, box_lookback: 8, clv_min: 0.8, ..Default::default() });
+        s.start_session(date, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let idx = (m - 555) / 5;
+            // Break bar closes at the BOTTOM of its own range → CLV ≈ -1, gate must block.
+            let (open, close, high, low) = if idx < 12 { (100.0, 100.0, 100.0, 100.0) }
+                else { (101.5, 101.0, 101.6, 101.0) };
+            let bar = StrategyBar { trading_date: date,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open, high, low, close, volume: 1000 },
+                instrument: "TEST".to_owned() };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
+        }
+        assert!(!entered, "CLV gate must block a weak-close box break");
     }
 
     #[test]
