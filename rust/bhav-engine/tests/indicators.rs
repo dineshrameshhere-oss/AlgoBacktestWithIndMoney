@@ -1,4 +1,13 @@
-use bhav_engine::indicators::{bollinger, rsi, supertrend_direction};
+use bhav_engine::indicators::{bollinger, donchian, rsi, supertrend_direction};
+
+#[test]
+fn donchian_breakout_levels_exclude_the_signal_bar() {
+    assert_eq!(
+        donchian(&[2.0, 3.0, 4.0], &[0.0, 1.0, 2.0], 2),
+        Some((3.0, 0.0))
+    );
+    assert_eq!(donchian(&[2.0, 3.0], &[0.0, 1.0], 2), None);
+}
 
 #[test]
 fn bollinger_uses_population_standard_deviation() {

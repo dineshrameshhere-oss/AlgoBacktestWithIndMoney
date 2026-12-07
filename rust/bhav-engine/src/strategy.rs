@@ -2,7 +2,10 @@
 
 use crate::{
     engine::StrategyBar,
-    indicators::{bollinger, rsi, supertrend_direction},
+    indicators::{
+        adx, bollinger, donchian, ema_last, keltner, rsi, supertrend_direction,
+        supertrend_sma_direction, volume_sma, vwap,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,5 +128,850 @@ impl NiftyPivotBollingerSupertrendRsi {
             (None, _, true, false) => SignalAction::EnterShort,
             _ => SignalAction::Hold,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// "DD Nifty BB Futures Signal V1" (Tradetron 999569854)
+// ---------------------------------------------------------------------------
+
+use chrono::{DateTime, Timelike, Utc};
+use chrono_tz::Asia::Kolkata;
+use serde::{Deserialize, Serialize};
+
+/// Tunable rule set for the Tradetron BB/ST/RSI futures-signal strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TradetronBbFuturesParams {
+    pub bb_period: usize,
+    pub bb_deviation: f64,
+    pub st_period: usize,
+    pub st_multiplier: f64,
+    pub st_kind: StKind,
+    pub rsi_period: usize,
+    pub rsi_long: f64,
+    pub rsi_short: f64,
+    pub vix_multiplier: f64,
+    /// EMA trend filter period; 0 disables it.
+    pub ema_period: usize,
+    /// ATR period for the volatility floor; 0 disables it.
+    pub atr_period: usize,
+    /// Minimum ATR as a fraction of price (0.002 = 0.2%); 0 disables it.
+    pub min_atr_pct: f64,
+    /// Option premium stop as a fraction of entry (0.85 = -15%).
+    pub stop_loss: f64,
+    /// Option premium target as a fraction of entry (1.35 = +35%).
+    pub target: f64,
+    /// Premium gain that arms the trailing stop, and the gap it keeps below the peak
+    /// (0.08 = activate at +8%, then lock breakeven and trail 8 points behind the peak).
+    pub trailing_stop: f64,
+    pub max_hold_minutes: i64,
+    pub reentry_cooldown_minutes: i64,
+    /// ADX period; 0 disables the ADX filter.
+    pub adx_period: usize,
+    /// ADX threshold; entries require ADX >= threshold when adx_period > 0.
+    pub adx_threshold: f64,
+    /// Entry window start (minutes since midnight, default 570 = 09:30).
+    pub entry_start_minute: i64,
+    /// Entry window end (minutes since midnight, default 900 = 15:00).
+    pub entry_end_minute: i64,
+    /// Channel family: Bollinger (default), Keltner, Donchian, or VWAP.
+    pub channel_kind: ChannelKind,
+    /// ATR multiplier for Keltner Channels.
+    pub keltner_multiplier: f64,
+    /// Donchian period; used when channel_kind is Donchian.
+    pub donchian_period: usize,
+    /// Volume SMA period; used when volume_filter_mult > 0.
+    pub volume_sma_period: usize,
+    /// Volume filter multiplier: 0 disables; entries require volume > vol_sma * mult.
+    pub volume_filter_mult: f64,
+    /// Enable fake-breakout veto (0 disables, >0 enables).
+    pub fake_breakout_veto: f64,
+    /// Volume ratio below which the breakout is treated as unconfirmed.
+    pub fake_breakout_vol_ratio: f64,
+    /// Fraction of band width the close must clear to count as a real breakout.
+    pub fake_breakout_close_frac: f64,
+    /// Enable the absorption fade book (0 disables, >0 enables).
+    pub fade_enabled: f64,
+    /// Run only the fade book (0 disables, >0 suppresses normal breakout entries).
+    pub fade_only: f64,
+    /// Fade requires last-bar volume > volume SMA × this.
+    pub fade_volume_mult: f64,
+    /// Fade stop distance in ATR.
+    pub fade_atr_stop_mult: f64,
+    /// Fade target distance in ATR.
+    pub fade_atr_target_mult: f64,
+    /// Fade time stop in minutes.
+    pub fade_max_hold_minutes: i64,
+    /// Hard option-premium backstop as a fraction of entry (0.80 = -20%).
+    pub fade_premium_stop: f64,
+}
+
+/// Supertrend smoothing family. Tradetron's `ST SMA` is the base; `Atr` is a swap variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StKind {
+    #[default]
+    Sma,
+    Atr,
+}
+
+/// Channel family for breakout signals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    #[default]
+    Bollinger,
+    Keltner,
+    Donchian,
+    Vwap,
+}
+
+impl Default for TradetronBbFuturesParams {
+    fn default() -> Self {
+        Self {
+            bb_period: 20,
+            bb_deviation: 2.0,
+            st_period: 10,
+            st_multiplier: 3.0,
+            st_kind: StKind::Sma,
+            rsi_period: 14,
+            rsi_long: 70.0,
+            rsi_short: 30.0,
+            vix_multiplier: 1.05,
+            ema_period: 0,
+            atr_period: 14,
+            min_atr_pct: 0.0,
+            stop_loss: 0.85,
+            target: 1.35,
+            trailing_stop: 0.08,
+            max_hold_minutes: 20,
+            reentry_cooldown_minutes: 10,
+            adx_period: 0,
+            adx_threshold: 20.0,
+            entry_start_minute: 570,
+            entry_end_minute: 900,
+            channel_kind: ChannelKind::Bollinger,
+            keltner_multiplier: 1.5,
+            donchian_period: 20,
+            volume_sma_period: 20,
+            volume_filter_mult: 0.0,
+            fake_breakout_veto: 0.0,
+            fake_breakout_vol_ratio: 0.7,
+            fake_breakout_close_frac: 0.05,
+            fade_enabled: 0.0,
+            fade_only: 0.0,
+            fade_volume_mult: 1.5,
+            fade_atr_stop_mult: 1.0,
+            fade_atr_target_mult: 1.5,
+            fade_max_hold_minutes: 60,
+            fade_premium_stop: 0.80,
+        }
+    }
+}
+
+/// Snapshot of the open option position supplied to the signal engine each bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TradetronPositionView {
+    pub side: SignalSide,
+    pub entry_price: f64,
+    pub mark_price: f64,
+    pub entry_time: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TradetronAction {
+    Hold,
+    EnterLong,
+    EnterShort,
+    Exit(&'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FiveMinuteBar {
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: u64,
+}
+
+/// Signal + option-exit rules from Tradetron's "DD Nifty BB Futures Signal V1".
+/// One-minute bars are aggregated into five-minute bars; indicators are computed on the
+/// continuous 5m series (prior sessions included), while pivots and the VIX gate reset daily.
+pub struct TradetronBbFutures {
+    params: TradetronBbFuturesParams,
+    r1: Option<f64>,
+    s1: Option<f64>,
+    vix_ok: bool,
+    blocked: bool,
+    bars: Vec<FiveMinuteBar>,
+    bucket: Option<FiveMinuteBar>,
+    bucket_start: Option<u32>,
+    st_direction: Option<i8>,
+    side: Option<SignalSide>,
+    peak: f64,
+    last_exit: Option<DateTime<Utc>>,
+    fade_stop: Option<f64>,
+    fade_target: Option<f64>,
+    fade_futures_entry: Option<f64>,
+}
+
+impl TradetronBbFutures {
+    pub fn new(params: TradetronBbFuturesParams) -> Self {
+        Self {
+            params,
+            r1: None,
+            s1: None,
+            vix_ok: false,
+            blocked: false,
+            bars: Vec::new(),
+            bucket: None,
+            bucket_start: None,
+            st_direction: None,
+            side: None,
+            peak: 0.0,
+            last_exit: None,
+            fade_stop: None,
+            fade_target: None,
+            fade_futures_entry: None,
+        }
+    }
+
+    /// Reset per-session state. The 5m indicator series is intentionally preserved so the
+    /// first signals of a session use the previous session's candles, as Tradetron does.
+    pub fn start_session(
+        &mut self,
+        prior_hlc: Option<(f64, f64, f64)>,
+        vix_closes: &[f64],
+        blocked: bool,
+    ) {
+        self.side = None;
+        self.peak = 0.0;
+        self.last_exit = None;
+        self.blocked = blocked;
+        self.bucket = None;
+        self.bucket_start = None;
+        self.st_direction = None;
+        self.fade_stop = None;
+        self.fade_target = None;
+        self.fade_futures_entry = None;
+        if let Some((high, low, close)) =
+            prior_hlc.filter(|(h, l, c)| h.is_finite() && l.is_finite() && c.is_finite() && h >= l)
+        {
+            let pivot = (high + low + close) / 3.0;
+            self.r1 = Some(2.0 * pivot - low);
+            self.s1 = Some(2.0 * pivot - high);
+        } else {
+            self.r1 = None;
+            self.s1 = None;
+        }
+        self.vix_ok = vix_closes.len() >= 15
+            && vix_closes.iter().all(|close| close.is_finite())
+            && vix_closes.last().is_some_and(|last| {
+                let mean = vix_closes[vix_closes.len() - 15..].iter().sum::<f64>() / 15.0;
+                *last <= mean * self.params.vix_multiplier
+            });
+    }
+
+    pub fn on_bar(
+        &mut self,
+        bar: &StrategyBar,
+        position: Option<TradetronPositionView>,
+    ) -> TradetronAction {
+        let local = bar.candle.timestamp_utc.with_timezone(&Kolkata);
+        let minute = local.time().num_seconds_from_midnight() / 60;
+        let bucket = minute / 5;
+        let mut completed = false;
+        match self.bucket_start {
+            Some(start) if start == bucket => {
+                if let Some(current) = self.bucket.as_mut() {
+                    current.high = current.high.max(bar.candle.high);
+                    current.low = current.low.min(bar.candle.low);
+                    current.close = bar.candle.close;
+                    current.volume += bar.candle.volume;
+                }
+            }
+            _ => {
+                if let Some(previous) = self.bucket.take() {
+                    self.bars.push(previous);
+                    if self.bars.len() > 300 {
+                        self.bars.drain(..self.bars.len() - 300);
+                    }
+                    completed = true;
+                }
+                self.bucket = Some(FiveMinuteBar {
+                    high: bar.candle.high,
+                    low: bar.candle.low,
+                    close: bar.candle.close,
+                    volume: bar.candle.volume,
+                });
+                self.bucket_start = Some(bucket);
+            }
+        }
+        if completed {
+            self.st_direction = self.compute_supertrend();
+        }
+
+        if let Some(position) = position {
+            if self.side.is_none() {
+                self.side = Some(position.side);
+                self.peak = position.entry_price;
+            }
+            if position.mark_price.is_finite() && position.mark_price > 0.0 {
+                self.peak = self.peak.max(position.mark_price);
+            }
+            if let Some(reason) = self.exit_reason(bar, &position) {
+                self.side = None;
+                self.peak = 0.0;
+                self.last_exit = Some(bar.candle.timestamp_utc);
+                return TradetronAction::Exit(reason);
+            }
+            return TradetronAction::Hold;
+        }
+        self.side = None;
+        self.peak = 0.0;
+        if completed {
+            // A fade order that never filled must not leave levels behind.
+            self.fade_stop = None;
+            self.fade_target = None;
+            self.fade_futures_entry = None;
+        }
+
+        if !completed
+            || self.r1.is_none()
+            || self.s1.is_none()
+            || !self.vix_ok
+            || self.blocked
+            || (minute as i64) < self.params.entry_start_minute
+            || (minute as i64) > self.params.entry_end_minute
+        {
+            return TradetronAction::Hold;
+        }
+        if self.last_exit.is_some_and(|exit| {
+            (bar.candle.timestamp_utc - exit).num_minutes() < self.params.reentry_cooldown_minutes
+        }) {
+            return TradetronAction::Hold;
+        }
+        let minimum = self
+            .params
+            .bb_period
+            .max(self.params.rsi_period + 1)
+            .max(self.params.st_period + 1)
+            .max(self.params.adx_period + 2)
+            .max(
+                if self.params.volume_filter_mult > 0.0 || self.params.fade_enabled > 0.0 {
+                    self.params.volume_sma_period
+                } else {
+                    0
+                },
+            )
+            .max(self.params.atr_period + 1)
+            .max(self.params.donchian_period);
+        if self.bars.len() < minimum {
+            return TradetronAction::Hold;
+        }
+        let closes = self.bars.iter().map(|bar| bar.close).collect::<Vec<_>>();
+        let highs = self.bars.iter().map(|bar| bar.high).collect::<Vec<_>>();
+        let lows = self.bars.iter().map(|bar| bar.low).collect::<Vec<_>>();
+        // Compute channel bands (Bollinger default).
+        let (upper, lower) = match self.params.channel_kind {
+            ChannelKind::Bollinger => {
+                let Some((u, l)) =
+                    bollinger(&closes, self.params.bb_period, self.params.bb_deviation)
+                else {
+                    return TradetronAction::Hold;
+                };
+                (u, l)
+            }
+            ChannelKind::Keltner => {
+                let Some((u, l)) = keltner(
+                    &highs,
+                    &lows,
+                    &closes,
+                    self.params.bb_period,
+                    self.params.keltner_multiplier,
+                ) else {
+                    return TradetronAction::Hold;
+                };
+                (u, l)
+            }
+            ChannelKind::Donchian => {
+                let Some((u, l)) = donchian(&highs, &lows, self.params.donchian_period) else {
+                    return TradetronAction::Hold;
+                };
+                (u, l)
+            }
+            ChannelKind::Vwap => {
+                let Some(vw) = vwap(&self.bars) else {
+                    return TradetronAction::Hold;
+                };
+                (vw, vw)
+            }
+        };
+        if self.params.fade_enabled > 0.0 && self.params.fade_only > 0.0 {
+            let volumes: Vec<u64> = self.bars.iter().map(|b| b.volume).collect();
+            let Some(vol_avg) = volume_sma(&volumes, self.params.volume_sma_period) else {
+                return TradetronAction::Hold;
+            };
+            let last_vol = *volumes.last().unwrap_or(&0) as f64;
+            let last = self.bars.last().expect("minimum bars checked");
+            let mid = (last.high + last.low) / 2.0;
+            let vol_ok = last_vol > vol_avg * self.params.fade_volume_mult;
+            // Failed upper pierce: high took the band, close fell back into the lower half.
+            let fade_short = last.high > upper && last.close < upper && last.close < mid && vol_ok;
+            // Failed lower pierce: low took the band, close recovered into the upper half.
+            let fade_long = last.low < lower && last.close > lower && last.close > mid && vol_ok;
+            if fade_short != fade_long {
+                let Some(atr_pct) = self.atr_pct(&highs, &lows, &closes) else {
+                    return TradetronAction::Hold;
+                };
+                let atr = atr_pct * last.close;
+                self.fade_futures_entry = Some(last.close);
+                if fade_short {
+                    self.fade_stop =
+                        Some(last.close + atr * self.params.fade_atr_stop_mult);
+                    self.fade_target =
+                        Some(last.close - atr * self.params.fade_atr_target_mult);
+                    return TradetronAction::EnterShort;
+                }
+                self.fade_stop = Some(last.close - atr * self.params.fade_atr_stop_mult);
+                self.fade_target = Some(last.close + atr * self.params.fade_atr_target_mult);
+                return TradetronAction::EnterLong;
+            }
+            return TradetronAction::Hold;
+        }
+        let Some(rsi) = rsi(&closes, self.params.rsi_period) else {
+            return TradetronAction::Hold;
+        };
+        let Some(trend) = self.direction(&highs, &lows, &closes) else {
+            return TradetronAction::Hold;
+        };
+        // ADX filter when adx_period > 0.
+        if self.params.adx_period > 0 {
+            let Some(adx_val) = adx(&highs, &lows, &closes, self.params.adx_period) else {
+                return TradetronAction::Hold;
+            };
+            if adx_val < self.params.adx_threshold {
+                return TradetronAction::Hold;
+            }
+        }
+        // Volume filter: entries require volume > vol_sma * mult when mult > 0.
+        if self.params.volume_filter_mult > 0.0 {
+            let volumes: Vec<u64> = self.bars.iter().map(|b| b.volume).collect();
+            let Some(vol_avg) = volume_sma(&volumes, self.params.volume_sma_period) else {
+                return TradetronAction::Hold;
+            };
+            let last_vol = *volumes.last().unwrap_or(&0) as f64;
+            if last_vol <= vol_avg * self.params.volume_filter_mult {
+                return TradetronAction::Hold;
+            }
+        }
+        let close = *closes.last().expect("minimum bars checked");
+        // Fake-breakout veto: skip entry when a breakout bar shows low
+        // volume, a new price extreme without volume confirmation, and a
+        // close barely beyond the band.
+        if self.params.fake_breakout_veto > 0.0 {
+            let volumes: Vec<u64> = self.bars.iter().map(|b| b.volume).collect();
+            let Some(vol_avg) = volume_sma(&volumes, self.params.volume_sma_period) else {
+                return TradetronAction::Hold;
+            };
+            let last_vol = *volumes.last().unwrap_or(&0) as f64;
+            let long_break = close > upper;
+            let short_break = close < lower;
+            if long_break || short_break {
+                let low_vol = last_vol < vol_avg * self.params.fake_breakout_vol_ratio;
+                let band_width = (upper - lower).abs().max(1e-9);
+                let barely_beyond = if long_break {
+                    (close - upper).abs() / band_width < self.params.fake_breakout_close_frac
+                } else {
+                    (lower - close).abs() / band_width < self.params.fake_breakout_close_frac
+                };
+                // New high / low check: the current high/low made a new extreme.
+                let last_high = *highs.last().unwrap_or(&close);
+                let last_low = *lows.last().unwrap_or(&close);
+                let prev_high = highs[highs.len().saturating_sub(2)];
+                let prev_low = lows[lows.len().saturating_sub(2)];
+                let new_extreme = (long_break && last_high > prev_high)
+                    || (short_break && last_low < prev_low);
+                if low_vol && new_extreme && barely_beyond {
+                    return TradetronAction::Hold;
+                }
+            }
+        }
+        let mut long = close > upper
+            && close > self.r1.expect("checked")
+            && trend > 0
+            && rsi > self.params.rsi_long;
+        let mut short = close < lower
+            && close < self.s1.expect("checked")
+            && trend < 0
+            && rsi < self.params.rsi_short;
+        if (long || short) && self.params.ema_period > 0 {
+            let Some(ema) = ema_last(&closes, self.params.ema_period) else {
+                return TradetronAction::Hold;
+            };
+            long &= close > ema;
+            short &= close < ema;
+        }
+        if (long || short) && self.params.min_atr_pct > 0.0 {
+            let Some(atr_pct) = self.atr_pct(&highs, &lows, &closes) else {
+                return TradetronAction::Hold;
+            };
+            if atr_pct < self.params.min_atr_pct {
+                return TradetronAction::Hold;
+            }
+        }
+        if long {
+            return TradetronAction::EnterLong;
+        }
+        if short {
+            return TradetronAction::EnterShort;
+        }
+        TradetronAction::Hold
+    }
+
+    fn direction(&self, highs: &[f64], lows: &[f64], closes: &[f64]) -> Option<i8> {
+        match self.params.st_kind {
+            StKind::Sma => supertrend_sma_direction(
+                highs,
+                lows,
+                closes,
+                self.params.st_period,
+                self.params.st_multiplier,
+            ),
+            StKind::Atr => supertrend_direction(
+                highs,
+                lows,
+                closes,
+                self.params.st_period,
+                self.params.st_multiplier,
+            ),
+        }
+    }
+
+    fn atr_pct(&self, highs: &[f64], lows: &[f64], closes: &[f64]) -> Option<f64> {
+        let period = self.params.atr_period;
+        if period == 0 || closes.len() < period + 1 {
+            return None;
+        }
+        let close = *closes.last()?;
+        if !close.is_finite() || close <= 0.0 {
+            return None;
+        }
+        let sum = (closes.len() - period..closes.len())
+            .map(|index| {
+                (highs[index] - lows[index])
+                    .max((highs[index] - closes[index - 1]).abs())
+                    .max((lows[index] - closes[index - 1]).abs())
+            })
+            .sum::<f64>();
+        Some(sum / period as f64 / close)
+    }
+
+    fn compute_supertrend(&self) -> Option<i8> {
+        let closes = self.bars.iter().map(|bar| bar.close).collect::<Vec<_>>();
+        let highs = self.bars.iter().map(|bar| bar.high).collect::<Vec<_>>();
+        let lows = self.bars.iter().map(|bar| bar.low).collect::<Vec<_>>();
+        self.direction(&highs, &lows, &closes)
+    }
+
+    fn exit_reason(
+        &self,
+        bar: &StrategyBar,
+        position: &TradetronPositionView,
+    ) -> Option<&'static str> {
+        if let (Some(stop), Some(target)) = (self.fade_stop, self.fade_target) {
+            let mark = bar.candle.close;
+            let stop_hit = match position.side {
+                SignalSide::Long => mark <= stop,
+                SignalSide::Short => mark >= stop,
+            };
+            if stop_hit {
+                return Some("fade_stop");
+            }
+            let target_hit = match position.side {
+                SignalSide::Long => mark >= target,
+                SignalSide::Short => mark <= target,
+            };
+            if target_hit {
+                return Some("fade_target");
+            }
+            if position.mark_price.is_finite()
+                && position.mark_price > 0.0
+                && position.mark_price <= position.entry_price * self.params.fade_premium_stop
+            {
+                return Some("fade_premium_stop");
+            }
+            if (bar.candle.timestamp_utc - position.entry_time).num_minutes()
+                >= self.params.fade_max_hold_minutes
+            {
+                return Some("fade_time_stop");
+            }
+            return None;
+        }
+        let st_flip = match (position.side, self.st_direction) {
+            (SignalSide::Long, Some(direction)) => direction < 0,
+            (SignalSide::Short, Some(direction)) => direction > 0,
+            _ => false,
+        };
+        if st_flip {
+            return Some("supertrend_flip");
+        }
+        if position.mark_price.is_finite() && position.mark_price > 0.0 {
+            if position.mark_price <= position.entry_price * self.params.stop_loss {
+                return Some("stop_loss");
+            }
+            if position.mark_price >= position.entry_price * self.params.target {
+                return Some("target");
+            }
+            if self.params.trailing_stop > 0.0
+                && position.entry_price > 0.0
+                && self.peak / position.entry_price - 1.0 >= self.params.trailing_stop
+            {
+                // Tradetron Leg TSL (tsl-pct, activate 8, lock 0, step 1/1): the stop starts
+                // at breakeven once armed, then rides this far behind the peak premium.
+                let peak_gain = self.peak / position.entry_price - 1.0;
+                let locked = (peak_gain - self.params.trailing_stop).max(0.0);
+                if position.mark_price <= position.entry_price * (1.0 + locked) {
+                    return Some("trailing_stop");
+                }
+            }
+        }
+        if (bar.candle.timestamp_utc - position.entry_time).num_minutes()
+            >= self.params.max_hold_minutes
+        {
+            return Some("time_stop");
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tradetron_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn strategy_bar(minute: u32, high: f64, low: f64, close: f64) -> StrategyBar {
+        let timestamp = Utc.with_ymd_and_hms(2025, 8, 1, 3, 45, 0).unwrap()
+            + chrono::Duration::minutes(minute as i64);
+        StrategyBar {
+            instrument: "NFO_TEST".into(),
+            candle: bhav_data::market_data::Candle {
+                timestamp_utc: timestamp,
+                open: close,
+                high,
+                low,
+                close,
+                volume: 1,
+            },
+            trading_date: chrono::NaiveDate::from_ymd_opt(2025, 8, 1).unwrap(),
+        }
+    }
+
+    #[test]
+    fn one_minute_bars_aggregate_into_five_minute_bars() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        signal.start_session(None, &[], false);
+        for minute in 0..5 {
+            signal.on_bar(&strategy_bar(minute, 101.0, 99.0, 100.0), None);
+        }
+        signal.on_bar(&strategy_bar(5, 103.0, 102.0, 102.5), None);
+        assert_eq!(signal.bars.len(), 1);
+        assert_eq!(signal.bars[0].high, 101.0);
+        assert_eq!(signal.bars[0].low, 99.0);
+        assert_eq!(signal.bars[0].close, 100.0);
+    }
+
+    #[test]
+    fn breakout_bucket_enters_long_after_indicators_warm_up() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        signal.bars = vec![
+            FiveMinuteBar {
+                high: 100.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1,
+            };
+            30
+        ];
+        signal.bucket = Some(FiveMinuteBar {
+            high: 120.0,
+            low: 119.0,
+            close: 120.0,
+            volume: 1000,
+        });
+        signal.bucket_start = Some(5);
+        signal.r1 = Some(90.0);
+        signal.s1 = Some(80.0);
+        signal.vix_ok = true;
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::EnterLong);
+    }
+
+    #[test]
+    fn premium_exits_follow_tradetron_thresholds() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        signal.st_direction = Some(1);
+        let bar = strategy_bar(10, 100.0, 100.0, 100.0);
+        let position = |mark: f64| TradetronPositionView {
+            side: SignalSide::Long,
+            entry_price: 100.0,
+            mark_price: mark,
+            entry_time: bar.candle.timestamp_utc - chrono::Duration::minutes(1),
+        };
+        assert_eq!(signal.exit_reason(&bar, &position(84.9)), Some("stop_loss"));
+        assert_eq!(signal.exit_reason(&bar, &position(135.1)), Some("target"));
+        signal.peak = 110.0;
+        assert_eq!(
+            signal.exit_reason(&bar, &position(100.0)),
+            Some("trailing_stop")
+        );
+        signal.peak = 105.0;
+        assert_eq!(signal.exit_reason(&bar, &position(97.0)), None);
+        signal.peak = 100.0;
+        let timed = TradetronPositionView {
+            entry_time: bar.candle.timestamp_utc - chrono::Duration::minutes(20),
+            ..position(100.0)
+        };
+        assert_eq!(signal.exit_reason(&bar, &timed), Some("time_stop"));
+    }
+
+    fn fade_fixture(params: TradetronBbFuturesParams) -> TradetronBbFutures {
+        let mut signal = TradetronBbFutures::new(params);
+        signal.start_session(None, &[], false);
+        signal.vix_ok = true;
+        signal.r1 = Some(0.0);
+        signal.s1 = Some(0.0);
+        signal.bars = vec![
+            FiveMinuteBar {
+                high: 100.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 100,
+            };
+            30
+        ];
+        signal
+    }
+
+    fn fade_params() -> TradetronBbFuturesParams {
+        TradetronBbFuturesParams {
+            fade_enabled: 1.0,
+            fade_only: 1.0,
+            fade_volume_mult: 1.5,
+            fade_atr_stop_mult: 1.0,
+            fade_atr_target_mult: 1.5,
+            fade_max_hold_minutes: 60,
+            fade_premium_stop: 0.80,
+            ..TradetronBbFuturesParams::default()
+        }
+    }
+
+    #[test]
+    fn fade_short_on_failed_upper_pierce() {
+        let mut signal = fade_fixture(fade_params());
+        signal.bucket = Some(FiveMinuteBar {
+            high: 120.0,
+            low: 99.0,
+            close: 99.9,
+            volume: 1000,
+        });
+        signal.bucket_start = Some(5);
+        let action = signal.on_bar(&strategy_bar(30, 101.0, 99.5, 100.5), None);
+        assert_eq!(action, TradetronAction::EnterShort);
+        let stop = signal.fade_stop.expect("stop armed");
+        let target = signal.fade_target.expect("target armed");
+        assert!(stop > 99.9, "stop {stop} should be above the close");
+        assert!(target < 99.9, "target {target} should be below the close");
+    }
+
+    #[test]
+    fn fade_long_on_failed_lower_pierce() {
+        let mut signal = fade_fixture(fade_params());
+        signal.bucket = Some(FiveMinuteBar {
+            high: 101.0,
+            low: 80.0,
+            close: 100.1,
+            volume: 1000,
+        });
+        signal.bucket_start = Some(5);
+        let action = signal.on_bar(&strategy_bar(30, 100.5, 99.5, 100.0), None);
+        assert_eq!(action, TradetronAction::EnterLong);
+        let stop = signal.fade_stop.expect("stop armed");
+        let target = signal.fade_target.expect("target armed");
+        assert!(stop < 100.1, "stop {stop} should be below the close");
+        assert!(target > 100.1, "target {target} should be above the close");
+    }
+
+    #[test]
+    fn fade_only_suppresses_base_breakout() {
+        let mut signal = TradetronBbFutures::new(fade_params());
+        signal.bars = vec![
+            FiveMinuteBar {
+                high: 100.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1,
+            };
+            30
+        ];
+        signal.bucket = Some(FiveMinuteBar {
+            high: 120.0,
+            low: 119.0,
+            close: 120.0,
+            volume: 1000,
+        });
+        signal.bucket_start = Some(5);
+        signal.r1 = Some(90.0);
+        signal.s1 = Some(80.0);
+        signal.vix_ok = true;
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::Hold);
+    }
+
+    #[test]
+    fn fade_short_exits_at_stop_and_target() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        signal.fade_stop = Some(102.0);
+        signal.fade_target = Some(96.0);
+        let stop_bar = strategy_bar(10, 100.0, 100.0, 103.0);
+        let position = |mark: f64, side: SignalSide| TradetronPositionView {
+            side,
+            entry_price: 100.0,
+            mark_price: mark,
+            entry_time: stop_bar.candle.timestamp_utc - chrono::Duration::minutes(1),
+        };
+        assert_eq!(
+            signal.exit_reason(&stop_bar, &position(100.0, SignalSide::Short)),
+            Some("fade_stop")
+        );
+        let target_bar = strategy_bar(11, 100.0, 100.0, 95.0);
+        assert_eq!(
+            signal.exit_reason(&target_bar, &position(100.0, SignalSide::Short)),
+            Some("fade_target")
+        );
+    }
+
+    #[test]
+    fn fade_exits_at_premium_and_time_stop() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        signal.fade_stop = Some(50.0);
+        signal.fade_target = Some(200.0);
+        let bar = strategy_bar(10, 100.0, 100.0, 100.0);
+        let position = TradetronPositionView {
+            side: SignalSide::Long,
+            entry_price: 100.0,
+            mark_price: 79.0,
+            entry_time: bar.candle.timestamp_utc - chrono::Duration::minutes(1),
+        };
+        assert_eq!(
+            signal.exit_reason(&bar, &position),
+            Some("fade_premium_stop")
+        );
+        let timed = TradetronPositionView {
+            mark_price: 100.0,
+            entry_time: bar.candle.timestamp_utc - chrono::Duration::minutes(61),
+            ..position
+        };
+        assert_eq!(signal.exit_reason(&bar, &timed), Some("fade_time_stop"));
     }
 }
