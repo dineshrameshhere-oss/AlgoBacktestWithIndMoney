@@ -19,6 +19,10 @@ import pyarrow.parquet as pq
 
 KOLKATA = ZoneInfo("Asia/Kolkata")
 BUCKETS = [(10, 11), (11, 12), (12, 13), (13, 14), (14, 15), (15, 18)]
+# Trades whose day VIX fell outside 10-18 are reported separately: the success bar
+# requires every 10-18 bucket positive, so out-of-range P&L must not be hidden inside
+# the "overall" figure or silently dropped from the report.
+OUT_OF_RANGE = (0, 0)
 VIX_GLOB = (
     "cache/indstocks/provider=INDstocks/instrument=NIDX_40000107/"
     "interval=1day/trading_date=*/part-*.parquet"
@@ -71,29 +75,30 @@ def analyse_runs(runs_dir="runs", prefix="sc_"):
         vix_vals = [vix.get(d) for d in dates]
         by_bucket = defaultdict(list)
         for v, pnl in zip(vix_vals, df["pnl_net"]):
-            if v is not None:
-                b = bucket_of(v)
-                if b:
-                    by_bucket[b].append(pnl)
+            if v is None:
+                continue
+            b = bucket_of(v)
+            by_bucket[b if b is not None else OUT_OF_RANGE].append(pnl)
         overall = metrics(df["pnl_net"].to_numpy())
         bmetrics = {b: metrics(pd.Series(by_bucket.get(b, []), dtype=float).to_numpy())
                     for b in BUCKETS}
+        oor = metrics(pd.Series(by_bucket.get(OUT_OF_RANGE, []), dtype=float).to_numpy())
         passes = (overall["pnl"] > 0 and overall["pf"] > 1.2 and overall["n"] >= 300
                   and all(m["pnl"] > 0 for m in bmetrics.values()))
-        rows.append((name, overall, bmetrics, passes))
-    rows.sort(key=lambda r: (r[3], r[1]["pnl"]), reverse=True)
+        rows.append((name, overall, bmetrics, oor, passes))
+    rows.sort(key=lambda r: (r[4], r[1]["pnl"]), reverse=True)
     return rows
 
 
 def report(rows):
     print(f"{'variant':<26} {'net':>10} {'PF':>5} {'WR':>5} {'N':>5} "
-          + " ".join(f"{lo}-{hi}" for lo, hi in BUCKETS) + "  PASS")
-    for name, o, bm, passes in rows:
+          + " ".join(f"{lo}-{hi}" for lo, hi in BUCKETS) + "  out-of-range  PASS")
+    for name, o, bm, oor, passes in rows:
         cells = " ".join(f"{bm[b]['pnl']:>8.0f}({bm[b]['n']:>3})" for b in BUCKETS)
         print(f"{name:<26} {o['pnl']:>10.0f} {o['pf']:>5.2f} {o['wr']:>5.1%} {o['n']:>5} "
-              f"{cells}  {'YES' if passes else 'no'}")
-    winners = [r[0] for r in rows if r[3]]
-    print(f"\nQualifying variants (net>0, PF>1.2, N>=300, every bucket>0): {winners or 'NONE'}")
+              f"{cells} {oor['pnl']:>9.0f}({oor['n']:>2})  {'YES' if passes else 'no'}")
+    winners = [r[0] for r in rows if r[4]]
+    print(f"\nQualifying variants (net>0, PF>1.2, N>=300, every 10-18 bucket>0): {winners or 'NONE'}")
 
 
 def self_test():
@@ -106,6 +111,16 @@ def self_test():
     assert bucket_of(18.1) is None
     m = metrics(pd.Series([100.0, -50.0, 50.0]).to_numpy())
     assert m["n"] == 3 and abs(m["wr"] - 2 / 3) < 1e-9 and abs(m["pf"] - 3.0) < 1e-9
+    # Out-of-range VIX must be bucketed, not dropped: bucket sums + out-of-range
+    # must reconcile with the overall P&L.
+    from collections import defaultdict as _dd
+    by = _dd(list)
+    for v, pnl in ((9.5, 10.0), (12.0, 20.0), (20.0, -5.0)):
+        b = bucket_of(v)
+        by[b if b is not None else OUT_OF_RANGE].append(pnl)
+    assert sum(by[OUT_OF_RANGE]) == 5.0
+    assert sum(by[(12, 13)]) == 20.0
+    assert sum(sum(x) for x in by.values()) == 25.0
     print("self-test OK")
 
 

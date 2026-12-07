@@ -66,6 +66,22 @@ No variant comes close to the N ≥ 300 bar: the highest trade count in the whol
 and a max-6-entries-per-day cap, a 2–4% TP / 1–2% SL filter simply does not fire often enough to
 reach 300 trades across 18 months while also clearing every bucket.
 
+### Trades outside the 10–18 VIX range
+
+India VIX in this window spans 9.15–27.89, so 3–30 trades per variant fall outside the six
+research buckets. The analysis script reports those separately in an `out-of-range` column, so the
+bucket figures reconcile with the overall net instead of silently hiding part of it:
+
+| Variant | Overall net ₹ | Sum of 10–18 buckets ₹ | Out-of-range ₹ |
+|---|---:|---:|---:|
+| sc_ema_ribbon_sl2 | +1,021 | +1,696 | −675 (3 trades) |
+| sc_vrev_vol | +819 | +2,029 | −1,210 (15 trades) |
+| sc_vwap_pb_cool | −515 | −2,253 | +1,738 (14 trades) |
+
+This does not change the verdict — the success bar requires every 10–18 bucket positive, and no
+variant meets it. It does mean the overall "Net ₹" column should not be read as the P&L of the
+10–18 regimes alone.
+
 ## Why this is not surprising
 
 Independent fact-checks of viral scalping strategies (research notes in
