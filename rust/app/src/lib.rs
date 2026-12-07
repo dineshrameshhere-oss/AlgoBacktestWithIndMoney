@@ -5333,6 +5333,7 @@ mod tests {
                 lot_size: 65,
                 reference_price: 100.0,
                 premium_band: Some((80.0, 100.0)),
+                tags: Default::default(),
             },
         });
         assert_eq!(

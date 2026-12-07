@@ -38,6 +38,8 @@ pub struct IndianCostModel {
     pub stt_sell_rate: f64,
     pub stt_exercised_rate: f64,
     pub gst_rate: f64,
+    #[serde(default)]
+    pub flat_brokerage: bool,
 }
 
 impl Default for IndianCostModel {
@@ -46,12 +48,24 @@ impl Default for IndianCostModel {
             slippage_ticks: 1.0,
             tick_size: 0.05,
             brokerage_per_order: 20.0,
-            exchange_txn_rate: 0.00003503,
+            // NSE rates effective Oct 1 2024 (Budget-2024); backtest windows are entirely post-change.
+            exchange_txn_rate: 0.0003503, // 0.03503% of premium (was 10x too low)
             sebi_rate: 0.000001,
             stamp_rate_buy: 0.00003,
-            stt_sell_rate: 0.000625,
-            stt_exercised_rate: 0.00125,
+            stt_sell_rate: 0.001,      // 0.1% of premium on sell (was 0.0625% pre-Oct-2024)
+            stt_exercised_rate: 0.002, // 0.2% intrinsic on exercised ITM (was 0.125%)
             gst_rate: 0.18,
+            flat_brokerage: false,
+        }
+    }
+}
+
+impl IndianCostModel {
+    pub fn flat_10() -> Self {
+        Self {
+            brokerage_per_order: 10.0,
+            flat_brokerage: true,
+            ..Self::default()
         }
     }
 }
@@ -67,6 +81,8 @@ impl CostModel for IndianCostModel {
         let mut out = CostBreakdown {
             brokerage: if turnover == 0.0 {
                 0.0
+            } else if self.flat_brokerage {
+                self.brokerage_per_order
             } else {
                 self.brokerage_per_order.min(0.0003 * turnover)
             },
@@ -96,6 +112,8 @@ pub struct Position {
     pub is_option: bool,
     pub strike: Option<i64>,
     pub option_type: Option<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, serde_json::Value>,
 }
 
 impl Position {
@@ -207,12 +225,23 @@ impl<M: CostModel> Portfolio<M> {
                 is_option,
                 strike,
                 option_type,
+                tags: BTreeMap::new(),
             },
         );
         Ok(self
             .positions
             .get(&instrument_key)
             .expect("position was inserted"))
+    }
+
+    pub fn set_position_tags(
+        &mut self,
+        instrument_key: &str,
+        tags: BTreeMap<String, serde_json::Value>,
+    ) {
+        if let Some(pos) = self.positions.get_mut(instrument_key) {
+            pos.tags.extend(tags);
+        }
     }
 
     pub fn close(
@@ -244,6 +273,9 @@ impl<M: CostModel> Portfolio<M> {
         self.cash += fill * close_qty as f64 - costs.total();
         self.total_costs += costs.total();
         let pnl_gross = (fill - pos.avg_price) * close_qty as f64;
+        let reason = reason.into();
+        let mut tags = pos.tags.clone();
+        tags.insert("exit_reason".to_owned(), serde_json::json!(reason));
         let trade = Trade {
             symbol: pos.symbol.clone(),
             instrument_key: instrument_key.to_owned(),
@@ -255,8 +287,8 @@ impl<M: CostModel> Portfolio<M> {
             pnl_gross,
             costs: costs.total(),
             pnl_net: pnl_gross - costs.total(),
-            reason: reason.into(),
-            tags: BTreeMap::new(),
+            reason,
+            tags,
         };
         if remainder == 0 {
             self.positions.remove(instrument_key);
@@ -293,5 +325,40 @@ impl<M: CostModel> Portfolio<M> {
 
     pub fn total_costs(&self) -> f64 {
         self.total_costs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_10_charges_flat_brokerage_even_on_small_turnover() {
+        let model = IndianCostModel::flat_10();
+        let c = model.costs(90.0, 75, true, false);
+        assert!((c.brokerage - 10.0).abs() < 1e-9);
+        assert_eq!(model.costs(0.0, 0, true, false).brokerage, 0.0);
+    }
+
+    #[test]
+    fn position_tags_flow_into_closed_trade() {
+        let mut p = Portfolio::new(10_000.0, IndianCostModel::flat_10());
+        let ts = DateTime::from_timestamp(1_700_000_000, 0).expect("valid ts");
+        p.open("OPT1", "OPT1", 75, 90.0, ts, true, Some(24000), Some("CE".into()))
+            .expect("open");
+        let mut tags = BTreeMap::new();
+        tags.insert("signal_indicator".to_owned(), serde_json::json!("ut_bot"));
+        p.set_position_tags("OPT1", tags);
+        let trade = p
+            .close("OPT1", 93.0, ts, "tp_hit", false, None)
+            .expect("close");
+        assert_eq!(
+            trade.tags.get("signal_indicator").and_then(|v| v.as_str()),
+            Some("ut_bot")
+        );
+        assert_eq!(
+            trade.tags.get("exit_reason").and_then(|v| v.as_str()),
+            Some("tp_hit")
+        );
     }
 }

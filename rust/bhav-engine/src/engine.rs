@@ -70,6 +70,7 @@ pub enum OptionIntent {
         reference_price: f64,
         /// When set, fills outside [min, max] are rejected before a position opens.
         premium_band: Option<(f64, f64)>,
+        tags: BTreeMap<String, serde_json::Value>,
     },
     Close {
         instrument_key: String,
@@ -206,6 +207,7 @@ impl StrategyContext<'_> {
             lot_size,
             reference_price,
             premium_band: None,
+            tags: BTreeMap::new(),
         });
         Ok(())
     }
@@ -224,6 +226,34 @@ impl StrategyContext<'_> {
         self.buy_option(underlying_key, option_type, strike_offset, lots, lot_size, reference_price)?;
         if let Some(OptionIntent::BuyAtm { premium_band: band, .. }) = self.option_intents.last_mut() {
             *band = premium_band;
+        }
+        Ok(())
+    }
+
+    /// Queue a banded option entry with structured trade tags propagated into `Trade.tags`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn buy_option_banded_tagged(
+        &mut self,
+        underlying_key: impl Into<String>,
+        option_type: impl Into<String>,
+        strike_offset: i64,
+        lots: i64,
+        lot_size: i64,
+        reference_price: f64,
+        premium_band: Option<(f64, f64)>,
+        tags: BTreeMap<String, serde_json::Value>,
+    ) -> Result<(), StrategyOrderError> {
+        self.buy_option_banded(
+            underlying_key,
+            option_type,
+            strike_offset,
+            lots,
+            lot_size,
+            reference_price,
+            premium_band,
+        )?;
+        if let Some(OptionIntent::BuyAtm { tags: intent_tags, .. }) = self.option_intents.last_mut() {
+            *intent_tags = tags;
         }
         Ok(())
     }
@@ -451,7 +481,7 @@ where
             .await
             .map_err(BacktestError::OptionExecution)?;
         let filled = match (&intent, fill) {
-            (OptionIntent::BuyAtm { lots, lot_size, premium_band, .. }, Some(fill)) => {
+            (OptionIntent::BuyAtm { lots, lot_size, premium_band, tags, .. }, Some(fill)) => {
                 let qty = lots.checked_mul(*lot_size);
                 let affordable =
                     qty.is_some_and(|qty| qty <= 0 || fill.price * qty as f64 <= portfolio.cash);
@@ -461,7 +491,8 @@ where
                     && fill.price > 0.0
                     && band_ok
                 {
-                    portfolio
+                    let key = fill.instrument_key.clone();
+                    if portfolio
                         .open(
                             fill.instrument_key,
                             fill.symbol,
@@ -473,6 +504,14 @@ where
                             Some(fill.option_type),
                         )
                         .is_ok()
+                    {
+                        if !tags.is_empty() {
+                            portfolio.set_position_tags(&key, tags.clone());
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
