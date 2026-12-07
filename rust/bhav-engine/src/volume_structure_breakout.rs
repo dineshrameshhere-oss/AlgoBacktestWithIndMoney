@@ -109,6 +109,18 @@ impl VolumeStructureBreakout {
         if std::env::var("VS_DEBUG").as_deref() == Ok("1") { eprintln!("VS start {} vix_len={} vix_ok={}", _date, vix_closes.len(), self.vix_ok); }
     }
 
+    /// Entry slots consumed today (max 6).
+    pub fn entries_today(&self) -> usize {
+        self.entries_today
+    }
+
+    /// Called when the executor rejects an entry order (e.g. premium outside the band).
+    /// Refunds the daily entry slot so the scalper can retry on a later bar.
+    pub fn reject_entry(&mut self) {
+        self.active_trade = None;
+        self.entries_today = self.entries_today.saturating_sub(1);
+    }
+
     pub fn on_bar(&mut self, bar: &StrategyBar, pos: Option<&TradetronPositionView>) -> TradetronAction {
         let minute = bar.candle.timestamp_utc.with_timezone(&Kolkata).hour() * 60
             + bar.candle.timestamp_utc.with_timezone(&Kolkata).minute();
@@ -717,6 +729,43 @@ mod tests {
             if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
         }
         assert!(entered, "session 2 close above prev day high should fire EnterLong");
+    }
+
+    #[test]
+    fn rejected_entry_refunds_daily_count_and_clears_pending_trade() {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let date2 = NaiveDate::from_ymd_opt(2025, 4, 2).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::PdhPdl, premium_min: 80.0, premium_max: 100.0,
+            ..Default::default() });
+        // Session 1 builds the previous-day high; session 2 breaks it.
+        s.start_session(date, &[12.0; 15]);
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let bar = StrategyBar { trading_date: date,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: 100.0, high: 100.0,
+                    low: 100.0, close: 100.0, volume: 1000 }, instrument: "TEST".to_owned() };
+            let _ = s.on_bar(&bar, None);
+        }
+        s.start_session(date2, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 2, m / 60, m % 60, 0).unwrap();
+            let close = if m < 700 { 100.0 } else { 101.0 };
+            let bar = StrategyBar { trading_date: date2,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: close - 0.2,
+                    high: close + 0.2, low: close - 0.2, close, volume: 1000 },
+                instrument: "TEST".to_owned() };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
+        }
+        assert!(entered, "signal should fire an entry");
+        assert_eq!(s.entries_today, 1, "entry signal consumes one daily slot");
+        // The premium band rejected the fill: the slot must be refunded and the trade cleared.
+        s.reject_entry();
+        assert_eq!(s.entries_today, 0, "rejected fill must refund the daily entry count");
+        assert!(s.active_trade.is_none(), "rejected fill must not leave a pending trade");
     }
 
     #[test]

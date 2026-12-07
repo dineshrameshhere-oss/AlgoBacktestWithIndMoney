@@ -1978,6 +1978,12 @@ impl Strategy for VolumeStructureStrategy {
         }
         Ok(())
     }
+
+    fn on_option_order(&mut self, result: OptionOrderResult) {
+        if matches!(result, OptionOrderResult::Rejected { .. }) {
+            self.signal.reject_entry();
+        }
+    }
 }
 
 struct OrbVwapVolumeStrategy {
@@ -5265,6 +5271,70 @@ mod tests {
             assert_eq!(p.entry_start_minute, 570, "{name}");
             assert_eq!(p.entry_end_minute, 885, "{name}");
         }
+    }
+
+    #[test]
+    fn volume_structure_runner_refunds_entry_slot_on_rejected_order() {
+        use bhav_engine::strategy::TradetronAction;
+        use chrono::TimeZone;
+        let params = VolumeStructureParams {
+            mode: EntryMode::PdhPdl, premium_min: 80.0, premium_max: 100.0,
+            ..Default::default()
+        };
+        let mut strategy = VolumeStructureStrategy {
+            signal: VolumeStructureBreakout::new(params),
+            underlying_key: "NSE_INDEX|Nifty 50".to_owned(),
+            lot_size: 65,
+            vix_sessions: BTreeMap::new(),
+            premium_band: Some((80.0, 100.0)),
+        };
+        // Session 1 builds the previous-day high; session 2 breaks it and takes an entry slot.
+        let d1 = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2025, 4, 2).unwrap();
+        strategy.signal.start_session(d1, &[12.0; 15]);
+        for m in 555..900u32 {
+            let dt = Utc.with_ymd_and_hms(2025, 4, 1, (m / 60) - 5, m % 60, 0).unwrap();
+            let bar = bhav_engine::engine::StrategyBar {
+                trading_date: d1,
+                candle: Candle { timestamp_utc: dt, open: 100.0, high: 100.0,
+                    low: 100.0, close: 100.0, volume: 1000 },
+                instrument: "TEST".to_owned(),
+            };
+            let _ = strategy.signal.on_bar(&bar, None);
+        }
+        strategy.signal.start_session(d2, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Utc.with_ymd_and_hms(2025, 4, 2, (m / 60) - 5, m % 60, 0).unwrap();
+            let close = if m < 700 { 100.0 } else { 101.0 };
+            let bar = bhav_engine::engine::StrategyBar {
+                trading_date: d2,
+                candle: Candle { timestamp_utc: dt, open: close - 0.2,
+                    high: close + 0.2, low: close - 0.2, close, volume: 1000 },
+                instrument: "TEST".to_owned(),
+            };
+            if matches!(strategy.signal.on_bar(&bar, None), TradetronAction::EnterLong) {
+                entered = true;
+                break;
+            }
+        }
+        assert!(entered, "signal should take an entry slot");
+        assert_eq!(strategy.signal.entries_today(), 1);
+        strategy.on_option_order(OptionOrderResult::Rejected {
+            intent: OptionIntent::BuyAtm {
+                underlying_key: "NSE_INDEX|Nifty 50".to_owned(),
+                option_type: "CE".to_owned(),
+                strike_offset: 0,
+                lots: 1,
+                lot_size: 65,
+                reference_price: 100.0,
+                premium_band: Some((80.0, 100.0)),
+            },
+        });
+        assert_eq!(
+            strategy.signal.entries_today(), 0,
+            "a rejected fill must refund the daily entry slot so the scalper can retry"
+        );
     }
 
     #[test]
