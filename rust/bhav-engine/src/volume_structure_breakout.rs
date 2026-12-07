@@ -84,6 +84,7 @@ pub struct VolumeStructureBreakout {
     active_trade: Option<ActiveTrade>, last_exit_time: Option<i64>, vix_ok: bool,
     entries_today: usize,
     knn_hist: Vec<f64>, knn_pending: Vec<(usize, i8, f64)>,
+    prev_day_high: Option<f64>, prev_day_low: Option<f64>,
 }
 
 impl VolumeStructureBreakout {
@@ -91,10 +92,16 @@ impl VolumeStructureBreakout {
         Self { params, bars_5m: Vec::new(), bucket: None, bucket_start: None,
             opens_5m: Vec::new(), pending_open: None,
             active_trade: None, last_exit_time: None, vix_ok: true, entries_today: 0,
-            knn_hist: Vec::new(), knn_pending: Vec::new() }
+            knn_hist: Vec::new(), knn_pending: Vec::new(),
+            prev_day_high: None, prev_day_low: None }
     }
 
     pub fn start_session(&mut self, _date: NaiveDate, vix_closes: &[f64]) {
+        // Capture the completed session's extremes before wiping the bar buffers (PdhPdl needs them).
+        if !self.bars_5m.is_empty() {
+            self.prev_day_high = Some(self.bars_5m.iter().map(|b| b.high).fold(f64::MIN, f64::max));
+            self.prev_day_low = Some(self.bars_5m.iter().map(|b| b.low).fold(f64::MAX, f64::min));
+        }
         self.active_trade = None; self.bucket = None; self.bucket_start = None;
         self.last_exit_time = None; self.entries_today = 0;
         self.bars_5m.clear(); self.opens_5m.clear(); self.pending_open = None;
@@ -318,9 +325,70 @@ impl VolumeStructureBreakout {
                 (bar_l < *swing_lo.last().unwrap() && close > *swing_lo.last().unwrap() && displacement && strong_up,
                  bar_h > *swing_hi.last().unwrap() && close < *swing_hi.last().unwrap() && displacement && strong_dn)
             }
-            // scalper signal arms are implemented in the following tasks
-            EntryMode::EmaRibbon | EntryMode::VwapPullback | EntryMode::OrbVwap | EntryMode::VReversal
-            | EntryMode::BoxBreak | EntryMode::PdhPdl | EntryMode::HaMomentum => (false, false),
+            EntryMode::EmaRibbon => {
+                let n = closes.len();
+                let (Some(ef), Some(es), Some(et), Some(efp), Some(esp)) = (
+                    ema_last(&closes, self.params.ema_fast_period),
+                    ema_last(&closes, self.params.ema_slow_period),
+                    ema_last(&closes, self.params.ema_trend_period),
+                    ema_last(&closes[..n - 1], self.params.ema_fast_period),
+                    ema_last(&closes[..n - 1], self.params.ema_slow_period),
+                ) else { return TradetronAction::Hold };
+                let bar_l = lows[n - 1]; let bar_h = highs[n - 1];
+                let open_cur = *self.opens_5m.last().unwrap_or(&close);
+                (ef > es && es > et && ef > efp && es > esp && bar_l <= ef && close > ef && close > open_cur,
+                 ef < es && es < et && ef < efp && es < esp && bar_h >= ef && close < ef && close < open_cur)
+            }
+            EntryMode::VwapPullback => {
+                let n = self.bars_5m.len();
+                let (Some(vw), Some(vwp)) = (vwap(&self.bars_5m), vwap(&self.bars_5m[..n - 3]))
+                else { return TradetronAction::Hold };
+                let bar_l = *lows.last().unwrap(); let bar_h = *highs.last().unwrap();
+                let open_cur = *self.opens_5m.last().unwrap_or(&close);
+                (close > vw && vw > vwp && bar_l <= vw && close > open_cur,
+                 close < vw && vw < vwp && bar_h >= vw && close < open_cur)
+            }
+            EntryMode::OrbVwap => {
+                let orb = &self.bars_5m[..self.params.or_bars];
+                let or_h = orb.iter().map(|b| b.high).fold(f64::MIN, f64::max);
+                let or_l = orb.iter().map(|b| b.low).fold(f64::MAX, f64::min);
+                let Some(vw) = vwap(&self.bars_5m) else { return TradetronAction::Hold };
+                let bar_l = *lows.last().unwrap(); let bar_h = *highs.last().unwrap();
+                let open_cur = *self.opens_5m.last().unwrap_or(&close);
+                let lo = if self.params.orb_pullback {
+                    (close > or_h && bar_l <= or_h && close > open_cur && close > vw,
+                     close < or_l && bar_h >= or_l && close < open_cur && close < vw)
+                } else {
+                    (close > or_h && prev_close <= or_h && close > vw,
+                     close < or_l && prev_close >= or_l && close < vw)
+                };
+                lo
+            }
+            EntryMode::VReversal => {
+                let n = highs.len();
+                let look = self.params.sweep_lookback.min(n - 2);
+                let recent_lo = lows[n - 1 - look..n - 1].iter().cloned().fold(f64::MAX, f64::min);
+                let recent_hi = highs[n - 1 - look..n - 1].iter().cloned().fold(f64::MIN, f64::max);
+                let bar_l = lows[n - 1]; let bar_h = highs[n - 1];
+                let strong_up = close > bar_l + 0.5 * (bar_h - bar_l);
+                let strong_dn = close < bar_h - 0.5 * (bar_h - bar_l);
+                (bar_l < recent_lo && close > recent_lo && strong_up,
+                 bar_h > recent_hi && close < recent_hi && strong_dn)
+            }
+            EntryMode::BoxBreak => {
+                let lb = self.params.box_lookback;
+                let box_hs = &highs[highs.len() - 1 - lb..highs.len() - 1];
+                let box_ls = &lows[lows.len() - 1 - lb..lows.len() - 1];
+                let box_h = box_hs.iter().cloned().fold(f64::MIN, f64::max);
+                let box_lv = box_ls.iter().cloned().fold(f64::MAX, f64::min);
+                (close > box_h && prev_close <= box_h, close < box_lv && prev_close >= box_lv)
+            }
+            EntryMode::PdhPdl => match (self.prev_day_high, self.prev_day_low) {
+                (Some(pdh), Some(pdl)) =>
+                    (close > pdh && prev_close <= pdh, close < pdl && prev_close >= pdl),
+                _ => (false, false), // first session: no previous day yet
+            },
+            EntryMode::HaMomentum => (false, false), // implemented in Task 4
         };
 
         if (long_sig || short_sig) && std::env::var("VS_DEBUG").as_deref() == Ok("1") { eprintln!("VS SIGNAL {} mode={:?} m={} long={}", bar.trading_date, self.params.mode, minute, long_sig); }
@@ -487,6 +555,60 @@ mod tests {
         let p = VolumeStructureParams::default();
         assert!(p.option_sl_mult < 1.0 && p.option_tp_mult > 1.5);
         assert_eq!(p.max_hold_minutes, 15);
+    }
+
+    #[test]
+    fn box_break_fires_on_range_break() {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::BoxBreak, box_lookback: 8, ..Default::default() });
+        s.start_session(date, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            // First 12 five-minute bars sit in a flat 100 box; the 13th closes at 101.5.
+            let idx = (m - 555) / 5;
+            let close = if idx < 12 { 100.0 } else { 101.5 };
+            let bar = StrategyBar { trading_date: date,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: close - 0.2,
+                    high: close + 0.3, low: close - 0.3, close, volume: 1000 },
+                instrument: "TEST".to_owned() };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
+        }
+        assert!(entered, "BoxBreak should fire on a close above the prior box high");
+    }
+
+    #[test]
+    fn pdhpdl_silent_first_session_then_fires() {
+        use bhav_data::market_data::Candle;
+        use chrono::{TimeZone, Utc};
+        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
+            mode: EntryMode::PdhPdl, ..Default::default() });
+        let d1 = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2025, 4, 2).unwrap();
+        s.start_session(d1, &[12.0; 15]);
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
+            let bar = StrategyBar { trading_date: d1,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: 100.0, high: 100.0,
+                    low: 100.0, close: 100.0, volume: 1000 }, instrument: "TEST".to_owned() };
+            assert!(!matches!(s.on_bar(&bar, None), TradetronAction::EnterLong),
+                "session 1 has no previous day — must stay silent");
+        }
+        s.start_session(d2, &[12.0; 15]);
+        let mut entered = false;
+        for m in 555..900u32 {
+            let dt = Kolkata.with_ymd_and_hms(2025, 4, 2, m / 60, m % 60, 0).unwrap();
+            let close = if m < 700 { 100.0 } else { 101.0 };
+            let bar = StrategyBar { trading_date: d2,
+                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: close - 0.2,
+                    high: close + 0.2, low: close - 0.2, close, volume: 1000 },
+                instrument: "TEST".to_owned() };
+            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
+        }
+        assert!(entered, "session 2 close above prev day high should fire EnterLong");
     }
 
     #[test]
