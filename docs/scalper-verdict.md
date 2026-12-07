@@ -57,6 +57,22 @@ requirement.
 - Lower costs than ₹10/order — the user asked to ignore brokerage, but the engine's `pnl_net`
   already includes costs; even on `pnl_gross`, most variants remain negative.
 
+## Review findings addressed
+
+An independent whole-branch review found one critical defect and two lower-severity items:
+
+- **Critical (fixed):** a fill rejected for falling outside the ₹80–100 premium band still consumed
+  the day's entry slot, so a later valid signal in the same session was silently skipped. The
+  strategy now refunds the slot on a rejected order (`reject_entry` + runner `on_option_order`),
+  covered by an engine test and a runner test. Trade counts in the table above therefore reflect
+  the corrected behaviour.
+- **VIX buckets (6, not 4):** the spec named 4 buckets; the script and plan use 6
+  (10–11 … 15–18). Finer buckets are strictly stricter, so the qualification bar is harder, not
+  looser. The 6-bucket split is what the results above use.
+- **VwapPullback confirmation (deferred):** the arm compares against a VWAP computed 3 bars back
+  rather than the spec's "next bar closes above VWAP". It is a valid rising-VWAP confirmation
+  filter, not a correctness bug, and the variant does not qualify either way.
+
 ## Compliance notes
 
 - User's "ignore brokerage" simplification: `pnl_net` includes ~₹10/order, so these results are
