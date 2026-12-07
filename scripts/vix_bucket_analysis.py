@@ -39,9 +39,9 @@ def load_vix_closes():
     out = {}
     for path in glob.glob(VIX_GLOB):
         date = os.path.basename(os.path.dirname(path)).split("=")[1]
-        table = pq.read_table(path, columns=["close", "coverage_state"])
-        closes = [c for c, s in zip(table["close"].to_pylist(), table["coverage_state"].to_pylist())
-                  if s == "ready" and c is not None]
+        table = pq.read_table(path, columns=["record_kind", "close"])
+        closes = [c for k, c in zip(table["record_kind"].to_pylist(), table["close"].to_pylist())
+                  if k == "candle" and c is not None]
         if closes:
             out[pd.Timestamp(date).date()] = closes[-1]
     return out

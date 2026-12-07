@@ -60,6 +60,56 @@ impl Strategy for BuyThenClose {
     }
 }
 
+struct PremiumBandBuyer {
+    requested: bool,
+    filled: bool,
+}
+
+impl Strategy for PremiumBandBuyer {
+    type Error = Infallible;
+
+    fn on_bar(&mut self, ctx: &mut StrategyContext<'_>) -> Result<(), Self::Error> {
+        if !self.requested {
+            // Out-of-band relative to the fixture's 100.0 fill price.
+            ctx.buy_option_banded(
+                "NSE_INDEX|Nifty 50", "CE", 0, 1, 65, ctx.bar.candle.close,
+                Some((110.0, 120.0)),
+            ).unwrap();
+            self.requested = true;
+        }
+        Ok(())
+    }
+
+    fn on_option_order(&mut self, result: OptionOrderResult) {
+        if matches!(result, OptionOrderResult::Filled { .. }) {
+            self.filled = true;
+        }
+    }
+}
+
+#[tokio::test]
+async fn out_of_band_premium_fill_is_rejected_without_opening_a_position() {
+    let batches = stream::iter([Ok(batch(vec![candle(4, 15, 100.0)]))]);
+    let events = run_streaming_with_options(
+        batches,
+        PremiumBandBuyer { requested: false, filled: false },
+        BacktestConfig {
+            starting_capital: 100_000.0,
+            cost_model: IndianCostModel { slippage_ticks: 0.0, ..Default::default() },
+            ..Default::default()
+        },
+        FixtureOptionExecutor,
+    );
+    futures_util::pin_mut!(events);
+    let mut completed = None;
+    while let Some(event) = events.next().await {
+        if let BacktestEvent::Completed(r) = event.unwrap() { completed = Some(r); }
+    }
+    let result = completed.unwrap();
+    assert!(result.portfolio.positions.is_empty(), "out-of-band fill must not open a position");
+    assert!(result.portfolio.closed_trades.is_empty(), "out-of-band fill must not book a trade: {:?}", result.portfolio.closed_trades);
+}
+
 #[tokio::test]
 async fn streams_strategy_replay_and_progress_before_final_result() {
     let batches = stream::iter([

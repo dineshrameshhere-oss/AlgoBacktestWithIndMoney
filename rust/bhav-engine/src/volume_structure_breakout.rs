@@ -520,22 +520,11 @@ fn value_area(highs: &[f64], lows: &[f64], vols: &[f64]) -> Option<(f64, f64)> {
     Some((lo + (b as f64 + 1.0) * step, lo + a as f64 * step))
 }
 
-/// Premium band is inactive when `premium_max == 0.0` (classic runs unchanged).
-fn band_reject(params: &VolumeStructureParams, fill: f64) -> Option<&'static str> {
-    if params.premium_max > 0.0 && (fill < params.premium_min || fill > params.premium_max) {
-        Some("band")
-    } else {
-        None
-    }
-}
-
 fn update_trailing(params: &VolumeStructureParams, trade: &mut ActiveTrade, pos: &TradetronPositionView) -> Option<&'static str> {
     let m = pos.mark_price;
     if !m.is_finite() || m <= 0.0 { return None; }
     if trade.entry_premium == 0.0 {
         let fill = if pos.entry_price.is_finite() && pos.entry_price > 0.0 { pos.entry_price } else { m };
-        // Reject a band-violating fill before setting entry/sl/tp — active_trade stays None on this path.
-        if let Some(reason) = band_reject(params, fill) { return Some(reason); }
         trade.entry_premium = fill;
         trade.sl_premium = fill * params.option_sl_mult;
         trade.tp_premium = fill * params.option_tp_mult;
@@ -728,52 +717,6 @@ mod tests {
             if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
         }
         assert!(entered, "session 2 close above prev day high should fire EnterLong");
-    }
-
-    #[test]
-    fn band_reject_only_when_active() {
-        let mut p = VolumeStructureParams::default();
-        assert_eq!(band_reject(&p, 120.0), None);          // band inactive
-        p.premium_min = 80.0; p.premium_max = 100.0;
-        assert_eq!(band_reject(&p, 90.0), None);           // inside
-        assert_eq!(band_reject(&p, 79.9), Some("band"));
-        assert_eq!(band_reject(&p, 100.1), Some("band"));
-    }
-
-    #[test]
-    fn band_reject_fill_leaves_no_position_and_refunds_entry() {
-        use bhav_data::market_data::Candle;
-        use chrono::{TimeZone, Utc};
-        use crate::strategy::TradetronPositionView;
-        let date = NaiveDate::from_ymd_opt(2025, 4, 1).unwrap();
-        let mut s = VolumeStructureBreakout::new(VolumeStructureParams {
-            mode: EntryMode::ObvBreakout, premium_min: 80.0, premium_max: 100.0,
-            ..Default::default() });
-        s.start_session(date, &[12.0; 15]);
-        // Trigger an entry first.
-        let mut entered = false;
-        for m in 555..900u32 {
-            let dt = Kolkata.with_ymd_and_hms(2025, 4, 1, m / 60, m % 60, 0).unwrap();
-            let close = 100.0 + (m - 555) as f64 * 0.5;
-            let bar = StrategyBar { trading_date: date,
-                candle: Candle { timestamp_utc: dt.with_timezone(&Utc), open: close - 0.3,
-                    high: close + 0.5, low: close - 1.0, close, volume: 1000 },
-                instrument: "TEST".to_owned() };
-            if matches!(s.on_bar(&bar, None), TradetronAction::EnterLong) { entered = true; break; }
-        }
-        assert!(entered);
-        let pos = TradetronPositionView {
-            side: SignalSide::Long, mark_price: 120.0, entry_price: 120.0,
-            entry_time: Utc.with_ymd_and_hms(2025, 4, 1, 4, 30, 0).unwrap(),
-        };
-        assert_eq!(s.on_bar(&StrategyBar {
-            trading_date: date,
-            candle: Candle { timestamp_utc: Kolkata.with_ymd_and_hms(2025, 4, 1, 10, 0, 0).unwrap().with_timezone(&Utc),
-                open: 120.0, high: 120.0, low: 120.0, close: 120.0, volume: 100 },
-            instrument: "TEST".to_owned(),
-        }, Some(&pos)), TradetronAction::Exit("band"));
-        assert!(s.active_trade.is_none(), "band reject must not leave a half-initialised trade");
-        assert_eq!(s.entries_today, 0, "band reject must refund the daily entry count");
     }
 
     #[test]

@@ -1923,6 +1923,7 @@ struct VolumeStructureStrategy {
     underlying_key: String,
     lot_size: i64,
     vix_sessions: BTreeMap<NaiveDate, f64>,
+    premium_band: Option<(f64, f64)>,
 }
 
 impl Strategy for VolumeStructureStrategy {
@@ -1965,10 +1966,10 @@ impl Strategy for VolumeStructureStrategy {
             });
         match self.signal.on_bar(ctx.bar, position.as_ref()) {
             TradetronAction::EnterLong => {
-                let _ = ctx.buy_option(self.underlying_key.clone(), "CE", 0, 1, self.lot_size, ctx.bar.candle.close);
+                let _ = ctx.buy_option_banded(self.underlying_key.clone(), "CE", 0, 1, self.lot_size, ctx.bar.candle.close, self.premium_band);
             }
             TradetronAction::EnterShort => {
-                let _ = ctx.buy_option(self.underlying_key.clone(), "PE", 0, 1, self.lot_size, ctx.bar.candle.close);
+                let _ = ctx.buy_option_banded(self.underlying_key.clone(), "PE", 0, 1, self.lot_size, ctx.bar.candle.close, self.premium_band);
             }
             TradetronAction::Exit(reason) => {
                 let _ = ctx.close_all(reason);
@@ -4803,6 +4804,8 @@ pub async fn run_volume_structure_parallel(
                 underlying_key: underlying.to_owned(),
                 lot_size,
                 vix_sessions: (*vix_sessions).clone(),
+                premium_band: (params.premium_min > 0.0 && params.premium_max >= params.premium_min)
+                    .then_some((params.premium_min, params.premium_max)),
             },
         ));
     }

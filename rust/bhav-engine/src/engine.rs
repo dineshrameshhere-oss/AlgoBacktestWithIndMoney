@@ -68,6 +68,8 @@ pub enum OptionIntent {
         lots: i64,
         lot_size: i64,
         reference_price: f64,
+        /// When set, fills outside [min, max] are rejected before a position opens.
+        premium_band: Option<(f64, f64)>,
     },
     Close {
         instrument_key: String,
@@ -167,6 +169,11 @@ impl StrategyContext<'_> {
         }
     }
 
+    /// Latest option premium mark for an open position, as of the current bar.
+    pub fn mark_price(&self, instrument: &str) -> Option<f64> {
+        self.last_prices.get(instrument).copied()
+    }
+
     /// Queue a long option request. The host resolves the expiry/strike and price after this
     /// callback, without network or filesystem work inside user strategy code.
     pub fn buy_option(
@@ -198,7 +205,26 @@ impl StrategyContext<'_> {
             lots,
             lot_size,
             reference_price,
+            premium_band: None,
         });
+        Ok(())
+    }
+
+    /// Queue a long option request that is only filled when the premium is inside the band.
+    pub fn buy_option_banded(
+        &mut self,
+        underlying_key: impl Into<String>,
+        option_type: impl Into<String>,
+        strike_offset: i64,
+        lots: i64,
+        lot_size: i64,
+        reference_price: f64,
+        premium_band: Option<(f64, f64)>,
+    ) -> Result<(), StrategyOrderError> {
+        self.buy_option(underlying_key, option_type, strike_offset, lots, lot_size, reference_price)?;
+        if let Some(OptionIntent::BuyAtm { premium_band: band, .. }) = self.option_intents.last_mut() {
+            *band = premium_band;
+        }
         Ok(())
     }
 }
@@ -347,15 +373,6 @@ where
                     process_option_intents(&mut strategy, &mut option_executor, intents, &bar, &mut portfolio).await?;
                 }
 
-                let mut intents = Vec::new();
-                {
-                    let mut ctx = StrategyContext { bar: &bar, allow_new_orders, portfolio: &mut portfolio, last_prices: &last_prices, option_intents: &mut intents };
-                    if !allow_new_orders {
-                        ctx.close_all("eod_square_off");
-                    }
-                    strategy.on_bar(&mut ctx).map_err(BacktestError::Strategy)?;
-                }
-                process_option_intents(&mut strategy, &mut option_executor, intents, &bar, &mut portfolio).await?;
                 let open_options = portfolio
                     .positions
                     .values()
@@ -367,6 +384,16 @@ where
                     .await
                     .map_err(BacktestError::OptionExecution)?;
                 last_prices.extend(option_marks);
+
+                let mut intents = Vec::new();
+                {
+                    let mut ctx = StrategyContext { bar: &bar, allow_new_orders, portfolio: &mut portfolio, last_prices: &last_prices, option_intents: &mut intents };
+                    if !allow_new_orders {
+                        ctx.close_all("eod_square_off");
+                    }
+                    strategy.on_bar(&mut ctx).map_err(BacktestError::Strategy)?;
+                }
+                process_option_intents(&mut strategy, &mut option_executor, intents, &bar, &mut portfolio).await?;
                 portfolio.mark(candle.timestamp_utc, &last_prices);
                 current_bar = Some(bar);
                 last_timestamp = Some(candle.timestamp_utc);
@@ -424,13 +451,15 @@ where
             .await
             .map_err(BacktestError::OptionExecution)?;
         let filled = match (&intent, fill) {
-            (OptionIntent::BuyAtm { lots, lot_size, .. }, Some(fill)) => {
+            (OptionIntent::BuyAtm { lots, lot_size, premium_band, .. }, Some(fill)) => {
                 let qty = lots.checked_mul(*lot_size);
                 let affordable =
                     qty.is_some_and(|qty| qty <= 0 || fill.price * qty as f64 <= portfolio.cash);
+                let band_ok = premium_band.is_none_or(|(lo, hi)| fill.price >= lo && fill.price <= hi);
                 if let Some(qty) = qty.filter(|qty| *qty != 0 && affordable)
                     && fill.price.is_finite()
                     && fill.price > 0.0
+                    && band_ok
                 {
                     portfolio
                         .open(
