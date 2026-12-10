@@ -40,6 +40,7 @@ fn all_presets() -> Vec<Preset> {
         .into_iter()
         .chain(enhanced_bb_futures_variants())
         .chain(crate::enhanced_variants::loss_rule_variants())
+        .chain(crate::enhanced_variants::vix_floor_variants())
         .map(Preset::BbFutures)
         .chain(enhanced_pivot_st_variants().into_iter().map(Preset::PivotSt))
         .chain(crate::bb_research_variants::bb_research_variants().into_iter().map(Preset::PivotSt))

@@ -232,6 +232,9 @@ pub struct TradetronBbFuturesParams {
     /// Stall exit fires when the option premium is below entry * this (0.90 = -10%).
     #[serde(default)]
     pub stall_floor: f64,
+    /// VIX gate also passes when the prior VIX close is below this level (0 disables).
+    #[serde(default)]
+    pub vix_floor: f64,
 }
 
 /// Supertrend smoothing family. Tradetron's `ST SMA` is the base; `Atr` is a swap variant.
@@ -301,6 +304,7 @@ impl Default for TradetronBbFuturesParams {
             vol_range_atr_mult: 1.5,
             stall_minutes: 0,
             stall_floor: 0.90,
+            vix_floor: 0.0,
         }
     }
 }
@@ -418,12 +422,17 @@ impl TradetronBbFutures {
             self.r1 = None;
             self.s1 = None;
         }
-        self.vix_ok = vix_closes.len() >= 15
+        let ratio_ok = vix_closes.len() >= 15
             && vix_closes.iter().all(|close| close.is_finite())
             && vix_closes.last().is_some_and(|last| {
                 let mean = vix_closes[vix_closes.len() - 15..].iter().sum::<f64>() / 15.0;
                 *last <= mean * self.params.vix_multiplier
             });
+        let floor_ok = self.params.vix_floor > 0.0
+            && vix_closes
+                .last()
+                .is_some_and(|last| last.is_finite() && *last < self.params.vix_floor);
+        self.vix_ok = ratio_ok || floor_ok;
         if vix_closes.len() >= 15 && vix_closes.iter().all(|close| close.is_finite()) {
             self.vix_last = vix_closes.last().copied();
             self.vix_mean15 =
@@ -1044,6 +1053,29 @@ mod tradetron_tests {
             },
             trading_date: chrono::NaiveDate::from_ymd_opt(2025, 8, 1).unwrap(),
         }
+    }
+
+    fn vix_gate(floor: f64, closes: &[f64]) -> bool {
+        let params = TradetronBbFuturesParams { vix_floor: floor, ..Default::default() };
+        let mut signal = TradetronBbFutures::new(params);
+        signal.start_session(None, closes, false);
+        signal.vix_ok
+    }
+
+    #[test]
+    fn vix_floor_passes_a_low_close_even_when_the_ratio_rule_fails() {
+        let mut closes = vec![12.0; 14];
+        closes.push(14.0); // 14 > 1.05 * mean(~12.13): ratio rule fails, 14 < 15
+        assert!(!vix_gate(0.0, &closes));
+        assert!(vix_gate(15.0, &closes));
+    }
+
+    #[test]
+    fn vix_floor_does_not_override_a_high_close() {
+        let mut closes = vec![16.0; 14];
+        closes.push(20.0);
+        assert!(!vix_gate(15.0, &closes));
+        assert!(vix_gate(15.0, &[16.0; 15]), "ratio rule still passes on its own");
     }
 
     #[test]

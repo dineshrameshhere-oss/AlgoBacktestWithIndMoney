@@ -711,6 +711,39 @@ pub fn loss_rule_variants() -> Vec<crate::VariantSpec> {
     out
 }
 
+/// The four shipped loss-rule presets with the VIX gate widened: also pass when the prior
+/// VIX close is below 15 (OR with the existing close <= 1.05 x 15-day mean).
+pub fn vix_floor_variants() -> Vec<crate::VariantSpec> {
+    const SHIPPED: [&str; 4] = [
+        "v21_penetration_guard_recycle_p2",
+        "v4_vwap_bands_mean_reversion_p2",
+        "v5_triple_channel_confluence_p2",
+        "v5_triple_channel_confluence_p123",
+    ];
+    loss_rule_variants()
+        .into_iter()
+        .filter(|spec| SHIPPED.contains(&spec.name.as_str()))
+        .map(|mut spec| {
+            spec.name.push_str("_vix15");
+            spec.params.vix_floor = 15.0;
+            spec
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod vix_floor_tests {
+    use super::*;
+
+    #[test]
+    fn builds_four_presets_with_the_floor_only_on_them() {
+        let specs = vix_floor_variants();
+        assert_eq!(specs.len(), 4);
+        assert!(specs.iter().all(|s| s.name.ends_with("_vix15") && s.params.vix_floor == 15.0));
+        assert!(loss_rule_variants().iter().all(|s| s.params.vix_floor == 0.0));
+    }
+}
+
 #[cfg(test)]
 mod loss_rule_tests {
     use super::*;
