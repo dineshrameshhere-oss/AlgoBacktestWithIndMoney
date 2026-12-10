@@ -29,6 +29,9 @@ pub struct VolumeStructureParams {
     pub max_hold_minutes: i64,
     pub entry_start_minute: u32, pub entry_end_minute: u32,
     pub vix_hard_cap: f64, pub vix_ratio_cap: f64, pub vix_lookback_days: usize,
+    /// VIX regime band (0.0 = unbounded). Only trade when prior-day VIX is within [min, max).
+    /// Used to split the same edge into a low-vol (VIX<15) and high-vol (VIX>=15) strategy.
+    pub vix_regime_min: f64, pub vix_regime_max: f64,
     pub reentry_cooldown_minutes: i64,
     /// ObvBreakout selectivity gates (0 = off): breakout-bar volume vs its 20-bar SMA, and EMA trend gate.
     pub volume_filter_mult: f64, pub obv_ema_period: usize,
@@ -58,6 +61,7 @@ impl Default for VolumeStructureParams {
             max_hold_minutes: 15,
             entry_start_minute: 570, entry_end_minute: 885,
             vix_hard_cap: 100.0, vix_ratio_cap: 1.05, vix_lookback_days: 15,
+            vix_regime_min: 0.0, vix_regime_max: 0.0,
             reentry_cooldown_minutes: 10,
             volume_filter_mult: 0.0, obv_ema_period: 0,
             clv_min: 0.0, ext_max_atr: 0.0,
@@ -105,7 +109,8 @@ impl VolumeStructureBreakout {
         self.active_trade = None; self.bucket = None; self.bucket_start = None;
         self.last_exit_time = None; self.entries_today = 0;
         self.bars_5m.clear(); self.opens_5m.clear(); self.pending_open = None;
-        self.vix_ok = check_vix_ok(vix_closes, self.params.vix_hard_cap, self.params.vix_ratio_cap, self.params.vix_lookback_days);
+        self.vix_ok = check_vix_ok(vix_closes, self.params.vix_hard_cap, self.params.vix_ratio_cap, self.params.vix_lookback_days)
+            && check_vix_regime(vix_closes, self.params.vix_regime_min, self.params.vix_regime_max);
         if std::env::var("VS_DEBUG").as_deref() == Ok("1") { eprintln!("VS start {} vix_len={} vix_ok={}", _date, vix_closes.len(), self.vix_ok); }
     }
 
@@ -616,6 +621,16 @@ fn check_vix_ok(vix_closes: &[f64], hard_cap: f64, ratio_cap: f64, lookback: usi
     true
 }
 
+/// Regime band on the prior-day VIX close. 0.0 bounds are unbounded.
+/// A missing VIX series fails open (never blocks a trade we cannot classify).
+fn check_vix_regime(vix_closes: &[f64], min: f64, max: f64) -> bool {
+    if min <= 0.0 && max <= 0.0 { return true; }
+    let last = match vix_closes.last() { Some(&v) if v.is_finite() && v > 0.0 => v, _ => return true };
+    if min > 0.0 && last < min { return false; }
+    if max > 0.0 && last >= max { return false; }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +640,17 @@ mod tests {
         let h = vec![10.0; n]; let l = vec![9.0; n]; let c = vec![9.5; n]; let v = vec![100.0; n];
         let m = mfi_series(&h, &l, &c, &v, 14);
         assert!(m.iter().all(|&x| (x - 50.0).abs() < 1e-9));
+    }
+    #[test]
+    fn vix_regime_band_splits_low_and_high() {
+        let vix = vec![12.0; 20];
+        assert!(check_vix_regime(&vix, 0.0, 15.0));   // low band takes it
+        assert!(!check_vix_regime(&vix, 15.0, 0.0));  // high band rejects it
+        let vix = vec![18.0; 20];
+        assert!(!check_vix_regime(&vix, 0.0, 15.0));
+        assert!(check_vix_regime(&vix, 15.0, 0.0));
+        assert!(check_vix_regime(&[], 0.0, 15.0));    // missing VIX fails open
+        assert!(check_vix_regime(&vix, 0.0, 0.0));    // both 0 = unbounded
     }
     #[test]
     fn default_params_valid() {

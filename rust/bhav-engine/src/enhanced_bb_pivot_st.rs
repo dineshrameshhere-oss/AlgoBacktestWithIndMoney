@@ -8,6 +8,9 @@ use chrono_tz::Asia::Kolkata;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bb_research::{ResearchParams, SeriesView},
+    portfolio::Trade,
+    streak_guard::StreakGuard,
     engine::StrategyBar,
     indicators::{adx, bollinger, ema_last, rsi, supertrend_sma_direction, volume_sma},
     strategy::{FiveMinuteBar, SignalSide, TradetronAction, TradetronPositionView},
@@ -29,6 +32,11 @@ pub struct EnhancedBbPivotStParams {
     pub entry_start_minute: u32, pub entry_end_minute: u32, pub reentry_cooldown_minutes: i64,
     /// 0 = unlimited. Cap new entries per session to truncate clustered-loss days.
     pub max_entries_per_day: usize,
+    /// Veto entries whose breakout close lands between these fractions of the band width
+    /// past the broken band. `hi <= lo` disables the guard.
+    pub penetration_veto_lo: f64, pub penetration_veto_hi: f64,
+    /// Research gates and streak guards (all off by default).
+    pub research: ResearchParams,
 }
 
 impl Default for EnhancedBbPivotStParams {
@@ -47,6 +55,8 @@ impl Default for EnhancedBbPivotStParams {
             volume_filter_mult: 0.0, max_hold_minutes: 20,
             entry_start_minute: 570, entry_end_minute: 900, reentry_cooldown_minutes: 10,
             max_entries_per_day: 0,
+            penetration_veto_lo: 0.0, penetration_veto_hi: 0.0,
+            research: ResearchParams::default(),
         }
     }
 }
@@ -65,16 +75,27 @@ pub struct EnhancedBbPivotSt {
     bars_5m: Vec<FiveMinuteBar>, bucket: Option<FiveMinuteBar>, bucket_start: Option<u32>,
     bar_idx: usize, active_pos: Option<ActivePosition>, last_exit_time: Option<i64>,
     last_st_dir: Option<i8>, entries_today: usize,
+    guard: StreakGuard, session_start_idx: usize, closed_seen: usize, last_entry_long: bool,
 }
 
 impl EnhancedBbPivotSt {
     pub fn new(params: EnhancedBbPivotStParams) -> Self {
-        Self { params, r1: None, s1: None, vix_ok: false, blocked: false, bars_5m: Vec::new(), bucket: None, bucket_start: None, bar_idx: 0, active_pos: None, last_exit_time: None, last_st_dir: None, entries_today: 0 }
+        Self { params, r1: None, s1: None, vix_ok: false, blocked: false, bars_5m: Vec::new(), bucket: None, bucket_start: None, bar_idx: 0, active_pos: None, last_exit_time: None, last_st_dir: None, entries_today: 0, guard: StreakGuard::new(params.research.guard), session_start_idx: 0, closed_seen: 0, last_entry_long: true }
+    }
+
+    /// Feed newly closed trades (net pnl) to the streak guard. Call before `start_session` and `on_bar`.
+    pub fn sync_closed_trades(&mut self, trades: &[Trade]) {
+        let minute_of_day = |t: &chrono::DateTime<chrono::Utc>| (t.with_timezone(&Kolkata).time().num_seconds_from_midnight() / 60) as i64;
+        for trade in trades.iter().skip(self.closed_seen) {
+            self.guard.record_trade(trade.pnl_net, minute_of_day(&trade.entry_time), minute_of_day(&trade.exit_time), self.last_entry_long);
+        }
+        self.closed_seen = trades.len();
     }
 
     pub fn start_session(&mut self, prior_hlc: Option<(f64,f64,f64)>, vix_closes: &[f64], blocked: bool) {
         self.active_pos = None; self.blocked = blocked; self.bucket = None; self.bucket_start = None;
         self.last_exit_time = None; self.last_st_dir = None; self.entries_today = 0;
+        self.guard.start_session(); self.session_start_idx = self.bar_idx;
         if let Some((h,l,c)) = prior_hlc.filter(|(h,l,c)| h.is_finite() && l.is_finite() && c.is_finite() && h >= l) {
             let p = (h+l+c)/3.0; self.r1 = Some(2.0*p-l); self.s1 = Some(2.0*p-h);
         } else { self.r1 = None; self.s1 = None; }
@@ -131,15 +152,36 @@ impl EnhancedBbPivotSt {
 
         let close = *closes.last().unwrap(); let r1 = self.r1.unwrap(); let s1 = self.s1.unwrap();
 
-        if close > bb_u && (!self.params.pivot_filter || close > r1) && st_dir > 0 && rsi_val > self.params.rsi_long {
-            self.entries_today += 1;
+        let view = self.params.research.active().then(|| self.series_view(&highs, &lows, &closes, &volumes));
+        let signal_ok = |long: bool| match &view {
+            Some(v) => self.params.research.entry_ok(long, v, bb_u, bb_l, st_dir, rsi_val, self.params.rsi_long, self.params.rsi_short),
+            None if long => close > bb_u && st_dir > 0 && rsi_val > self.params.rsi_long,
+            None => close < bb_l && st_dir < 0 && rsi_val < self.params.rsi_short,
+        };
+        if signal_ok(true) && (!self.params.pivot_filter || close > r1) && self.guard.allows(minute as i64, true) {
+            if self.penetration_vetoed(bb_u, bb_l, close, true) { return TradetronAction::Hold; }
+            self.entries_today += 1; self.last_entry_long = true;
             self.active_pos = Some(ActivePosition { side: SignalSide::Long, entry_premium: 0.0, sl_premium: 0.0, tp_premium: 0.0, peak_premium: 0.0, partial_taken: false, trailing_active: false, entry_time: minute as i64 }); return TradetronAction::EnterLong;
         }
-        if close < bb_l && (!self.params.pivot_filter || close < s1) && st_dir < 0 && rsi_val < self.params.rsi_short {
-            self.entries_today += 1;
+        if signal_ok(false) && (!self.params.pivot_filter || close < s1) && self.guard.allows(minute as i64, false) {
+            if self.penetration_vetoed(bb_u, bb_l, close, false) { return TradetronAction::Hold; }
+            self.entries_today += 1; self.last_entry_long = false;
             self.active_pos = Some(ActivePosition { side: SignalSide::Short, entry_premium: 0.0, sl_premium: 0.0, tp_premium: 0.0, peak_premium: 0.0, partial_taken: false, trailing_active: false, entry_time: minute as i64 }); return TradetronAction::EnterShort;
         }
         TradetronAction::Hold
+    }
+
+    fn series_view(&self, highs: &[f64], lows: &[f64], closes: &[f64], volumes: &[u64]) -> SeriesView {
+        let session_len = (self.bar_idx - self.session_start_idx).min(closes.len());
+        SeriesView { highs: highs.to_vec(), lows: lows.to_vec(), closes: closes.to_vec(), volumes: volumes.iter().map(|v| *v as f64).collect(), session_len }
+    }
+
+    /// True when the breakout close lands inside the guarded penetration slice.
+    fn penetration_vetoed(&self, upper: f64, lower: f64, close: f64, long: bool) -> bool {
+        if self.params.penetration_veto_hi <= self.params.penetration_veto_lo { return false; }
+        let band_width = (upper - lower).abs().max(1e-9);
+        let penetration = if long { (close - upper) / band_width } else { (lower - close) / band_width };
+        penetration >= self.params.penetration_veto_lo && penetration <= self.params.penetration_veto_hi
     }
 
     fn update_trailing(&mut self, trade: &mut ActivePosition, pos: &TradetronPositionView) {

@@ -1,9 +1,11 @@
 //! Rust translation of `dd_nifty_pivot_bb_supertrend_rsi`'s indicator and signal rules.
 
+use std::collections::BTreeMap;
+
 use crate::{
     engine::StrategyBar,
     indicators::{
-        adx, bollinger, donchian, ema_last, keltner, rsi, supertrend_direction,
+        adx, atr, bollinger, donchian, ema_last, keltner, rsi, supertrend_direction,
         supertrend_sma_direction, volume_sma, vwap,
     },
 };
@@ -164,6 +166,10 @@ pub struct TradetronBbFuturesParams {
     /// Premium gain that arms the trailing stop, and the gap it keeps below the peak
     /// (0.08 = activate at +8%, then lock breakeven and trail 8 points behind the peak).
     pub trailing_stop: f64,
+    /// Granularity, in minutes, at which the trailing-stop peak is sampled. 0 = every 1-minute
+    /// mark (tight); 5 = only on completed 5-minute signal bars, matching the deployed plan's
+    /// Leg TSL evaluation cadence and its measured fills.
+    pub trailing_peak_minutes: i64,
     pub max_hold_minutes: i64,
     pub reentry_cooldown_minutes: i64,
     /// ADX period; 0 disables the ADX filter.
@@ -190,6 +196,12 @@ pub struct TradetronBbFuturesParams {
     pub fake_breakout_vol_ratio: f64,
     /// Fraction of band width the close must clear to count as a real breakout.
     pub fake_breakout_close_frac: f64,
+    /// Penetration-veto floor, in band widths: entries whose close sits between
+    /// `penetration_veto_lo` and `penetration_veto_hi` band widths beyond the broken band are
+    /// skipped. The murky middle is where late entries live. Set lo >= hi (or hi = 0) to disable.
+    pub penetration_veto_lo: f64,
+    /// Penetration-veto ceiling, in band widths (0.30 = 30% of the band width).
+    pub penetration_veto_hi: f64,
     /// Enable the absorption fade book (0 disables, >0 enables).
     pub fade_enabled: f64,
     /// Run only the fade book (0 disables, >0 suppresses normal breakout entries).
@@ -244,6 +256,7 @@ impl Default for TradetronBbFuturesParams {
             stop_loss: 0.85,
             target: 1.35,
             trailing_stop: 0.08,
+            trailing_peak_minutes: 0,
             max_hold_minutes: 20,
             reentry_cooldown_minutes: 10,
             adx_period: 0,
@@ -258,6 +271,8 @@ impl Default for TradetronBbFuturesParams {
             fake_breakout_veto: 0.0,
             fake_breakout_vol_ratio: 0.7,
             fake_breakout_close_frac: 0.05,
+            penetration_veto_lo: 0.0,
+            penetration_veto_hi: 0.0,
             fade_enabled: 0.0,
             fade_only: 0.0,
             fade_volume_mult: 1.5,
@@ -309,10 +324,18 @@ pub struct TradetronBbFutures {
     st_direction: Option<i8>,
     side: Option<SignalSide>,
     peak: f64,
+    /// Timestamp of the last trailing-peak sample, for the `trailing_peak_minutes` cadence.
+    last_peak_sample: Option<DateTime<Utc>>,
     last_exit: Option<DateTime<Utc>>,
     fade_stop: Option<f64>,
     fade_target: Option<f64>,
     fade_futures_entry: Option<f64>,
+    /// Indicator snapshot captured when `on_bar` returns a fresh entry signal.
+    pending_tags: Option<BTreeMap<String, serde_json::Value>>,
+    vix_last: Option<f64>,
+    vix_mean15: Option<f64>,
+    /// ATR% samples per completed 5m bar, for the vol-regime percentile tag.
+    atr_history: Vec<f64>,
 }
 
 impl TradetronBbFutures {
@@ -329,10 +352,15 @@ impl TradetronBbFutures {
             st_direction: None,
             side: None,
             peak: 0.0,
+            last_peak_sample: None,
             last_exit: None,
             fade_stop: None,
             fade_target: None,
             fade_futures_entry: None,
+            pending_tags: None,
+            vix_last: None,
+            vix_mean15: None,
+            atr_history: Vec::new(),
         }
     }
 
@@ -346,6 +374,7 @@ impl TradetronBbFutures {
     ) {
         self.side = None;
         self.peak = 0.0;
+        self.last_peak_sample = None;
         self.last_exit = None;
         self.blocked = blocked;
         self.bucket = None;
@@ -370,6 +399,33 @@ impl TradetronBbFutures {
                 let mean = vix_closes[vix_closes.len() - 15..].iter().sum::<f64>() / 15.0;
                 *last <= mean * self.params.vix_multiplier
             });
+        if vix_closes.len() >= 15 && vix_closes.iter().all(|close| close.is_finite()) {
+            self.vix_last = vix_closes.last().copied();
+            self.vix_mean15 =
+                Some(vix_closes[vix_closes.len() - 15..].iter().sum::<f64>() / 15.0);
+        } else {
+            self.vix_last = None;
+            self.vix_mean15 = None;
+        }
+    }
+
+    /// Indicator snapshot for the entry `on_bar` just returned; empty when no entry fired.
+    pub fn take_pending_tags(&mut self) -> BTreeMap<String, serde_json::Value> {
+        self.pending_tags.take().unwrap_or_default()
+    }
+
+    fn atr_sample(&self) -> Option<f64> {
+        if self.bars.len() < 15 {
+            return None;
+        }
+        let closes = self.bars.iter().map(|bar| bar.close).collect::<Vec<_>>();
+        let highs = self.bars.iter().map(|bar| bar.high).collect::<Vec<_>>();
+        let lows = self.bars.iter().map(|bar| bar.low).collect::<Vec<_>>();
+        let close = *closes.last()?;
+        if !close.is_finite() || close <= 0.0 {
+            return None;
+        }
+        atr(&highs, &lows, &closes, 14).map(|value| value / close)
     }
 
     pub fn on_bar(
@@ -380,6 +436,7 @@ impl TradetronBbFutures {
         let local = bar.candle.timestamp_utc.with_timezone(&Kolkata);
         let minute = local.time().num_seconds_from_midnight() / 60;
         let bucket = minute / 5;
+        self.pending_tags = None;
         let mut completed = false;
         match self.bucket_start {
             Some(start) if start == bucket => {
@@ -409,6 +466,12 @@ impl TradetronBbFutures {
         }
         if completed {
             self.st_direction = self.compute_supertrend();
+            if let Some(sample) = self.atr_sample() {
+                self.atr_history.push(sample);
+                if self.atr_history.len() > 500 {
+                    self.atr_history.drain(..self.atr_history.len() - 500);
+                }
+            }
         }
 
         if let Some(position) = position {
@@ -416,12 +479,21 @@ impl TradetronBbFutures {
                 self.side = Some(position.side);
                 self.peak = position.entry_price;
             }
-            if position.mark_price.is_finite() && position.mark_price > 0.0 {
+            // The trailing peak is sampled on the configured cadence: 0 = every 1-minute mark,
+            // >0 = only on wall-clock minute boundaries that are multiples of that value. The
+            // deployed plan's Leg TSL used 5, i.e. the option premium's 5-minute high-water
+            // mark; sampling it every minute cuts winners ~9pp earlier.
+            let utc_minute = bar.candle.timestamp_utc.num_seconds_from_midnight() as i64 / 60;
+            let peak_due = self.params.trailing_peak_minutes <= 0
+                || utc_minute % self.params.trailing_peak_minutes == 0;
+            if peak_due && position.mark_price.is_finite() && position.mark_price > 0.0 {
                 self.peak = self.peak.max(position.mark_price);
+                self.last_peak_sample = Some(bar.candle.timestamp_utc);
             }
             if let Some(reason) = self.exit_reason(bar, &position) {
                 self.side = None;
                 self.peak = 0.0;
+                self.last_peak_sample = None;
                 self.last_exit = Some(bar.candle.timestamp_utc);
                 return TradetronAction::Exit(reason);
             }
@@ -429,6 +501,7 @@ impl TradetronBbFutures {
         }
         self.side = None;
         self.peak = 0.0;
+        self.last_peak_sample = None;
         if completed {
             // A fade order that never filled must not leave levels behind.
             self.fade_stop = None;
@@ -620,13 +693,154 @@ impl TradetronBbFutures {
                 return TradetronAction::Hold;
             }
         }
+        if (long || short) && self.params.penetration_veto_hi > self.params.penetration_veto_lo {
+            let band_width = (upper - lower).abs().max(1e-9);
+            let penetration = if long {
+                (close - upper) / band_width
+            } else {
+                (lower - close) / band_width
+            };
+            if penetration >= self.params.penetration_veto_lo
+                && penetration <= self.params.penetration_veto_hi
+            {
+                return TradetronAction::Hold;
+            }
+        }
         if long {
+            self.pending_tags = Some(self.entry_tags(
+                &closes,
+                &highs,
+                &lows,
+                upper,
+                lower,
+                close,
+                rsi,
+                trend,
+                minute as i64,
+                bar.candle.timestamp_utc,
+                "channel_break_long",
+            ));
             return TradetronAction::EnterLong;
         }
         if short {
+            self.pending_tags = Some(self.entry_tags(
+                &closes,
+                &highs,
+                &lows,
+                upper,
+                lower,
+                close,
+                rsi,
+                trend,
+                minute as i64,
+                bar.candle.timestamp_utc,
+                "channel_break_short",
+            ));
             return TradetronAction::EnterShort;
         }
         TradetronAction::Hold
+    }
+
+    /// Everything the signal looked at on the entry bar, as trade tags so `trades.parquet`
+    /// can be pivoted without replaying the cache.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_tags(
+        &self,
+        closes: &[f64],
+        highs: &[f64],
+        lows: &[f64],
+        upper: f64,
+        lower: f64,
+        close: f64,
+        rsi_value: f64,
+        trend: i8,
+        minute: i64,
+        timestamp: DateTime<Utc>,
+        entry_reason: &str,
+    ) -> BTreeMap<String, serde_json::Value> {
+        let mut tags = BTreeMap::new();
+        let mut put = |key: &str, value: serde_json::Value| {
+            tags.insert(key.to_owned(), value);
+        };
+        let channel = match self.params.channel_kind {
+            ChannelKind::Bollinger => "bollinger",
+            ChannelKind::Keltner => "keltner",
+            ChannelKind::Donchian => "donchian",
+            ChannelKind::Vwap => "vwap",
+        };
+        let last = self.bars.last().copied();
+        let volumes = self.bars.iter().map(|bar| bar.volume).collect::<Vec<_>>();
+        let vol_avg = volume_sma(&volumes, self.params.volume_sma_period.max(1))
+            .filter(|average| *average > 0.0);
+        let last_volume = volumes.last().copied().unwrap_or(0) as f64;
+        let atr_pct = self.atr_sample();
+        let atr_avg = if self.atr_history.is_empty() {
+            None
+        } else {
+            Some(self.atr_history.iter().sum::<f64>() / self.atr_history.len() as f64)
+        };
+        let atr_pctl = atr_pct.map(|value| {
+            let below = self.atr_history.iter().filter(|sample| **sample < value).count();
+            below as f64 / self.atr_history.len().max(1) as f64
+        });
+        let vwap_now = vwap(&self.bars);
+        let adx_value = adx(highs, lows, closes, self.params.adx_period.max(1));
+        let local = timestamp.with_timezone(&Kolkata);
+        let dow = local.format("%u").to_string().parse::<i64>().unwrap_or(0);
+        let band_width = (upper - lower).max(1e-9);
+        put("signal_indicator", serde_json::json!(channel));
+        put("timeframe", serde_json::json!("5minute"));
+        if let Some(last) = last {
+            put("signal_candle_high", serde_json::json!(last.high));            put("signal_candle_low", serde_json::json!(last.low));
+            put("signal_candle_close", serde_json::json!(last.close));
+            put("signal_candle_volume", serde_json::json!(last.volume));
+        }
+        put("entry_reason", serde_json::json!(entry_reason));
+        put("vix", serde_json::json!(self.vix_last.unwrap_or(0.0)));
+        put("vix_mean15", serde_json::json!(self.vix_mean15.unwrap_or(0.0)));
+        put("channel_upper", serde_json::json!(upper));
+        put("channel_lower", serde_json::json!(lower));
+        put("channel_mid", serde_json::json!((upper + lower) / 2.0));
+        put(
+            "channel_pos",
+            serde_json::json!((close - lower) / band_width),
+        );
+        put(
+            "channel_width_pct",
+            serde_json::json!(band_width / close * 100.0),
+        );
+        put("atr_pct", serde_json::json!(atr_pct.unwrap_or(0.0) * 100.0));
+        put(
+            "atr_vs_avg",
+            serde_json::json!(match (atr_pct, atr_avg) {
+                (Some(value), Some(average)) if average > 0.0 => value / average,
+                _ => 0.0,
+            }),
+        );
+        put("atr_pctl", serde_json::json!(atr_pctl.unwrap_or(0.0)));
+        put(
+            "vwap_dist_pct",
+            serde_json::json!(vwap_now.map_or(0.0, |value| (close - value) / value * 100.0)),
+        );
+        put(
+            "volume_ratio",
+            serde_json::json!(vol_avg.map_or(0.0, |average| last_volume / average)),
+        );
+        put("rsi", serde_json::json!(rsi_value));
+        put("st_dir", serde_json::json!(trend));
+        put(
+            "r1_dist_pct",
+            serde_json::json!(self.r1.map_or(0.0, |value| (close - value) / close * 100.0)),
+        );
+        put(
+            "s1_dist_pct",
+            serde_json::json!(self.s1.map_or(0.0, |value| (close - value) / close * 100.0)),
+        );
+        put("adx", serde_json::json!(adx_value.unwrap_or(0.0)));
+        put("minutes_from_open", serde_json::json!(minute - 555));
+        put("dow", serde_json::json!(dow));
+        put("bars_len", serde_json::json!(self.bars.len()));
+        tags
     }
 
     fn direction(&self, highs: &[f64], lows: &[f64], closes: &[f64]) -> Option<i8> {

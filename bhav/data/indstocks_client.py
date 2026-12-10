@@ -150,7 +150,10 @@ class IndstocksClient:
         index_id = self._load_index_codes().get(f"{exchange.upper()}:{index_name.upper()}")
         if not index_id:
             raise IndstocksError(f"INDstocks index master has no entry for {index_name}")
-        code = f"{exchange}_{index_id}"
+        # Index historical data uses the index scrip-code namespace (NIDX_/BIDX_),
+        # not the plain exchange prefix (NSE_/BSE_) — the latter returns DATA_NOT_AVAILABLE.
+        idx_prefix = {"NSE": "NIDX", "BSE": "BIDX"}.get(exchange.upper(), f"{exchange.upper()}IDX")
+        code = f"{idx_prefix}_{index_id}"
         data = self._get(
             f"/market/historical/{interval}",
             {"scrip-codes": code, "start_time": self._epoch_ms(from_date), "end_time": self._epoch_ms(to_date + timedelta(days=1))},

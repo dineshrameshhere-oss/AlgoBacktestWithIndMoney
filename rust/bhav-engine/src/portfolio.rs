@@ -68,6 +68,19 @@ impl IndianCostModel {
             ..Self::default()
         }
     }
+
+    /// Pre-correction NSE rates (exchange txn 0.003503%, STT 0.0625% sell / 0.125% exercised).
+    /// The deployed `BB_Pivot_ST_VIX_H15_SL65_TP180` headline (+519.75%) was measured on this
+    /// scale; `default()` is the corrected scale. Kept so both scales can be reproduced and
+    /// compared without re-deriving the gap.
+    pub fn legacy() -> Self {
+        Self {
+            exchange_txn_rate: 0.00003503,
+            stt_sell_rate: 0.000625,
+            stt_exercised_rate: 0.00125,
+            ..Self::default()
+        }
+    }
 }
 
 impl CostModel for IndianCostModel {

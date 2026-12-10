@@ -5,8 +5,13 @@
 //! day. Refreshes remove prior daily partitions and add their replacement rows in one transaction.
 
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
@@ -72,11 +77,25 @@ impl CoverageState {
     }
 }
 
+/// Active Parquet files per `(instrument, interval)` keyed by trading date, relative to the
+/// cache root. Built from one Delta snapshot so reads never re-open the (very long) log.
+type FileIndex = HashMap<(String, String), BTreeMap<NaiveDate, Vec<String>>>;
+
+#[derive(Default)]
+struct IndexState {
+    index: Mutex<Option<Arc<FileIndex>>>,
+    table_opens: AtomicUsize,
+}
+
 /// Local, Delta-log-backed cache. A single append transaction carries both candle rows and
 /// coverage rows for a batch, so interrupted downloads never create valid-looking partial days.
+///
+/// Clones share one in-memory file index, rebuilt after every `append_batch` through any clone.
+/// Commits made by another process while this cache is alive are not seen until a new cache is made.
 #[derive(Clone)]
 pub struct DeltaCandleCache {
     root: PathBuf,
+    state: Arc<IndexState>,
 }
 
 impl DeltaCandleCache {
@@ -89,7 +108,57 @@ impl DeltaCandleCache {
         } else {
             root
         };
-        Self { root }
+        Self {
+            root,
+            state: Arc::default(),
+        }
+    }
+
+    /// How many times the Delta table was opened to (re)build the file index.
+    pub fn table_opens(&self) -> usize {
+        self.state.table_opens.load(Ordering::Relaxed)
+    }
+
+    async fn file_index(&self) -> Result<Arc<FileIndex>, DeltaCacheError> {
+        if let Some(index) = self.state.index.lock().expect("index lock").clone() {
+            return Ok(index);
+        }
+        let table_path =
+            Url::from_directory_path(&self.root).map_err(|_| DeltaCacheError::InvalidPath)?;
+        let table = open_table(table_path).await?;
+        self.state.table_opens.fetch_add(1, Ordering::Relaxed);
+        let provider = [(
+            "provider",
+            deltalake::FilterOp::Eq,
+            deltalake::FilterValue::Scalar("INDstocks"),
+        )];
+        let files = table
+            .get_active_add_actions_by_partitions(&provider)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut index = FileIndex::new();
+        for view in files {
+            let partitions = view.partition_values_map();
+            let text = |name: &str| partitions.get(name).and_then(Option::as_deref);
+            let (Some(instrument), Some(interval), Some(day_text)) =
+                (text("instrument"), text("interval"), text("trading_date"))
+            else {
+                return Err(DeltaCacheError::Read(
+                    "missing Delta partition value".into(),
+                ));
+            };
+            let day = NaiveDate::parse_from_str(day_text, "%Y-%m-%d")
+                .map_err(|err| DeltaCacheError::Read(err.to_string()))?;
+            index
+                .entry((instrument.to_owned(), interval.to_owned()))
+                .or_default()
+                .entry(day)
+                .or_default()
+                .push(view.path().to_string());
+        }
+        let index = Arc::new(index);
+        *self.state.index.lock().expect("index lock") = Some(index.clone());
+        Ok(index)
     }
 
     /// Append a fully validated API batch. `omitted_keys` are rejected here: callers must first
@@ -211,6 +280,7 @@ impl DeltaCandleCache {
                 .build(Some(snapshot), table.log_store(), operation)
                 .await?;
             table.state = Some(committed.snapshot());
+            *self.state.index.lock().expect("index lock") = None;
         }
         Ok(())
     }
@@ -227,123 +297,89 @@ impl DeltaCandleCache {
         if start > end_inclusive {
             return Ok(CachedRange::default());
         }
-        let table_path =
-            Url::from_directory_path(&self.root).map_err(|_| DeltaCacheError::InvalidPath)?;
         if !self.root.join("_delta_log").exists() {
             return Ok(CachedRange::default());
         }
-        let table = open_table(table_path).await?;
-        let end_exclusive = end_inclusive
-            .checked_add_days(Days::new(1))
-            .ok_or(DeltaCacheError::InvalidPath)?;
-        let start_text = start.to_string();
-        let end_text = end_exclusive.to_string();
-        let filters = [
-            (
-                "provider",
-                deltalake::FilterOp::Eq,
-                deltalake::FilterValue::Scalar("INDstocks"),
-            ),
-            (
-                "instrument",
-                deltalake::FilterOp::Eq,
-                deltalake::FilterValue::Scalar(instrument),
-            ),
-            (
-                "interval",
-                deltalake::FilterOp::Eq,
-                deltalake::FilterValue::Scalar(interval),
-            ),
-            (
-                "trading_date",
-                deltalake::FilterOp::Ge,
-                deltalake::FilterValue::Scalar(&start_text),
-            ),
-            (
-                "trading_date",
-                deltalake::FilterOp::Lt,
-                deltalake::FilterValue::Scalar(&end_text),
-            ),
-        ];
-        let files = table
-            .get_active_add_actions_by_partitions(&filters)
-            .try_collect::<Vec<_>>()
-            .await?;
+        let index = self.file_index().await?;
         let mut result = CachedRange::default();
-        for view in files {
-            let partitions = view.partition_values_map();
-            let day_text = partitions
-                .get("trading_date")
-                .and_then(Option::as_deref)
-                .ok_or_else(|| DeltaCacheError::Read("missing Delta date partition".into()))?;
-            let day = NaiveDate::parse_from_str(day_text, "%Y-%m-%d")
+        let Some(days) = index.get(&(instrument.to_owned(), interval.to_owned())) else {
+            return Ok(result);
+        };
+        for (&day, paths) in days.range(start..=end_inclusive) {
+            for relative in paths {
+                let path = self.root.join(relative);
+                let reader = ParquetRecordBatchReaderBuilder::try_new(
+                    File::open(path).map_err(|err| DeltaCacheError::Read(err.to_string()))?,
+                )
+                .map_err(|err| DeltaCacheError::Read(err.to_string()))?
+                .build()
                 .map_err(|err| DeltaCacheError::Read(err.to_string()))?;
-            let path = self.root.join(view.path().as_ref());
-            let reader = ParquetRecordBatchReaderBuilder::try_new(
-                File::open(path).map_err(|err| DeltaCacheError::Read(err.to_string()))?,
-            )
-            .map_err(|err| DeltaCacheError::Read(err.to_string()))?
-            .build()
-            .map_err(|err| DeltaCacheError::Read(err.to_string()))?;
-            for batch in reader {
-                let batch = batch.map_err(|err| DeltaCacheError::Read(err.to_string()))?;
-                let kind_idx = batch
-                    .schema()
-                    .index_of("record_kind")
-                    .map_err(|err| DeltaCacheError::Read(err.to_string()))?;
-                let kinds = batch
-                    .column(kind_idx)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| DeltaCacheError::Read("record_kind is not UTF-8".into()))?;
-                for row in 0..batch.num_rows() {
-                    match kinds.value(row) {
-                        "candle" => {
-                            let timestamp =
-                                int_at(&batch, "timestamp_utc_ms", row)?.ok_or_else(|| {
-                                    DeltaCacheError::Read("candle has no timestamp".into())
-                                })?;
-                            let timestamp_utc = DateTime::<Utc>::from_timestamp_millis(timestamp)
-                                .ok_or_else(|| {
-                                DeltaCacheError::Read("candle timestamp is invalid".into())
-                            })?;
-                            result.candles.push(Candle {
-                                timestamp_utc,
-                                open: float_at(&batch, "open", row)?.ok_or_else(|| {
-                                    DeltaCacheError::Read("candle has no open".into())
-                                })?,
-                                high: float_at(&batch, "high", row)?.ok_or_else(|| {
-                                    DeltaCacheError::Read("candle has no high".into())
-                                })?,
-                                low: float_at(&batch, "low", row)?.ok_or_else(|| {
-                                    DeltaCacheError::Read("candle has no low".into())
-                                })?,
-                                close: float_at(&batch, "close", row)?.ok_or_else(|| {
-                                    DeltaCacheError::Read("candle has no close".into())
-                                })?,
-                                volume: int_at(&batch, "volume", row)?
+                for batch in reader {
+                    let batch = batch.map_err(|err| DeltaCacheError::Read(err.to_string()))?;
+                    let kind_idx = batch
+                        .schema()
+                        .index_of("record_kind")
+                        .map_err(|err| DeltaCacheError::Read(err.to_string()))?;
+                    let kinds = batch
+                        .column(kind_idx)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| DeltaCacheError::Read("record_kind is not UTF-8".into()))?;
+                    for row in 0..batch.num_rows() {
+                        match kinds.value(row) {
+                            "candle" => {
+                                let timestamp = int_at(&batch, "timestamp_utc_ms", row)?
                                     .ok_or_else(|| {
-                                        DeltaCacheError::Read("candle has no volume".into())
-                                    })?
-                                    .try_into()
-                                    .map_err(|_| {
-                                        DeltaCacheError::Read("candle volume is negative".into())
+                                        DeltaCacheError::Read("candle has no timestamp".into())
+                                    })?;
+                                let timestamp_utc = DateTime::<Utc>::from_timestamp_millis(
+                                    timestamp,
+                                )
+                                .ok_or_else(|| {
+                                    DeltaCacheError::Read("candle timestamp is invalid".into())
+                                })?;
+                                result.candles.push(Candle {
+                                    timestamp_utc,
+                                    open: float_at(&batch, "open", row)?.ok_or_else(|| {
+                                        DeltaCacheError::Read("candle has no open".into())
                                     })?,
-                            });
+                                    high: float_at(&batch, "high", row)?.ok_or_else(|| {
+                                        DeltaCacheError::Read("candle has no high".into())
+                                    })?,
+                                    low: float_at(&batch, "low", row)?.ok_or_else(|| {
+                                        DeltaCacheError::Read("candle has no low".into())
+                                    })?,
+                                    close: float_at(&batch, "close", row)?.ok_or_else(|| {
+                                        DeltaCacheError::Read("candle has no close".into())
+                                    })?,
+                                    volume: int_at(&batch, "volume", row)?
+                                        .ok_or_else(|| {
+                                            DeltaCacheError::Read("candle has no volume".into())
+                                        })?
+                                        .try_into()
+                                        .map_err(|_| {
+                                            DeltaCacheError::Read(
+                                                "candle volume is negative".into(),
+                                            )
+                                        })?,
+                                });
+                            }
+                            "coverage" => {
+                                let state = match string_at(&batch, "coverage_state", row)? {
+                                    Some("present") => CoverageState::Present,
+                                    Some("empty") => CoverageState::Empty,
+                                    _ => {
+                                        return Err(DeltaCacheError::Read(
+                                            "invalid coverage state".into(),
+                                        ));
+                                    }
+                                };
+                                result.coverage.insert(day, state);
+                            }
+                            _ => {
+                                return Err(DeltaCacheError::Read("unknown cache row kind".into()));
+                            }
                         }
-                        "coverage" => {
-                            let state = match string_at(&batch, "coverage_state", row)? {
-                                Some("present") => CoverageState::Present,
-                                Some("empty") => CoverageState::Empty,
-                                _ => {
-                                    return Err(DeltaCacheError::Read(
-                                        "invalid coverage state".into(),
-                                    ));
-                                }
-                            };
-                            result.coverage.insert(day, state);
-                        }
-                        _ => return Err(DeltaCacheError::Read("unknown cache row kind".into())),
                     }
                 }
             }
@@ -455,4 +491,152 @@ fn coverage_record(batch: &CandleBatch, instrument: &str, date: NaiveDate, state
         "timestamp_utc_ms": null, "open": null, "high": null, "low": null, "close": null,
         "volume": null, "coverage_state": state
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::RequestWindow;
+
+    fn day(n: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2025, 3, n).unwrap()
+    }
+
+    fn batch_for(date: NaiveDate, instrument: &str) -> CandleBatch {
+        let timestamp_utc = DateTime::parse_from_rfc3339(&format!("{date}T04:00:00Z"))
+            .unwrap()
+            .with_timezone(&Utc);
+        CandleBatch {
+            window: RequestWindow {
+                start: date,
+                end_exclusive: date.succ_opt().unwrap(),
+            },
+            interval: "1minute".into(),
+            requested_ids: vec![instrument.to_owned()],
+            data: crate::market_data::ParsedCandleResponse {
+                candles: BTreeMap::from([(
+                    instrument.to_owned(),
+                    vec![Candle {
+                        timestamp_utc,
+                        open: 1.0,
+                        high: 2.0,
+                        low: 0.5,
+                        close: 1.5,
+                        volume: 10,
+                    }],
+                )]),
+                omitted_keys: Vec::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_loads_open_the_delta_table_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DeltaCandleCache::new(dir.path());
+        cache
+            .append_batch(&batch_for(day(3), "NFO_X"))
+            .await
+            .unwrap();
+        let first = cache
+            .load_range("NFO_X", "1minute", day(3), day(3))
+            .await
+            .unwrap();
+        let second = cache
+            .load_range("NFO_X", "1minute", day(3), day(3))
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.candles.len(), 1);
+        assert_eq!(cache.table_opens(), 1);
+    }
+
+    #[tokio::test]
+    async fn append_invalidates_the_index_so_new_days_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DeltaCandleCache::new(dir.path());
+        cache
+            .append_batch(&batch_for(day(3), "NFO_X"))
+            .await
+            .unwrap();
+        assert_eq!(
+            cache
+                .load_range("NFO_X", "1minute", day(3), day(4))
+                .await
+                .unwrap()
+                .candles
+                .len(),
+            1
+        );
+        cache
+            .append_batch(&batch_for(day(4), "NFO_X"))
+            .await
+            .unwrap();
+        let both = cache
+            .load_range("NFO_X", "1minute", day(3), day(4))
+            .await
+            .unwrap();
+        assert_eq!(both.candles.len(), 2);
+        assert_eq!(both.coverage.len(), 2);
+        assert_eq!(cache.table_opens(), 2);
+    }
+
+    #[tokio::test]
+    async fn clones_share_one_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DeltaCandleCache::new(dir.path());
+        cache
+            .append_batch(&batch_for(day(3), "NFO_X"))
+            .await
+            .unwrap();
+        let clone = cache.clone();
+        clone
+            .load_range("NFO_X", "1minute", day(3), day(3))
+            .await
+            .unwrap();
+        cache
+            .load_range("NFO_X", "1minute", day(3), day(3))
+            .await
+            .unwrap();
+        assert_eq!(cache.table_opens(), 1);
+    }
+
+    #[tokio::test]
+    async fn other_instruments_and_intervals_are_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DeltaCandleCache::new(dir.path());
+        cache
+            .append_batch(&batch_for(day(3), "NFO_X"))
+            .await
+            .unwrap();
+        cache
+            .append_batch(&batch_for(day(3), "NFO_Y"))
+            .await
+            .unwrap();
+        assert_eq!(
+            cache
+                .load_range("NFO_X", "1minute", day(3), day(3))
+                .await
+                .unwrap()
+                .candles
+                .len(),
+            1
+        );
+        assert!(
+            cache
+                .load_range("NFO_X", "1day", day(3), day(3))
+                .await
+                .unwrap()
+                .candles
+                .is_empty()
+        );
+        assert!(
+            cache
+                .load_range("NFO_Z", "1minute", day(3), day(3))
+                .await
+                .unwrap()
+                .coverage
+                .is_empty()
+        );
+    }
 }

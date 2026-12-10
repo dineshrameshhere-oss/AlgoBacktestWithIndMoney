@@ -422,7 +422,7 @@ fn read_equity(path: &Path) -> Result<Vec<(DateTime<Utc>, f64)>, OutputError> {
     Ok(rows)
 }
 
-fn read_trades(path: &Path) -> Result<Vec<Trade>, OutputError> {
+pub fn read_trades(path: &Path) -> Result<Vec<Trade>, OutputError> {
     let mut reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?.build()?;
     let mut trades = Vec::new();
     for batch in &mut reader {

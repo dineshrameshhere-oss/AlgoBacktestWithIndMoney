@@ -4,6 +4,7 @@ pub mod backtest;
 pub mod client;
 #[cfg(feature = "delta-cache")]
 pub mod delta_cache;
+pub mod expiry_calc;
 pub mod futures;
 pub mod instrument;
 pub mod instruments;

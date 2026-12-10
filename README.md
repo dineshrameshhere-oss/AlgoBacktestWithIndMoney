@@ -115,6 +115,19 @@ Useful flags:
 
 Results are written to `runs/<run_id>/` as `trades.parquet`, `equity_curve.parquet`, `metrics.json`, and `manifest.json` (with a SHA256 checksum of the metrics for reproducibility).
 
+## Quickstart — Rust strategy runner
+
+Run preset strategy variants by name on the fixed config (capital 10,000, Nifty 50, 2025-04-01..2026-10-29 INDstocks option window). Details: [rust/README.md](rust/README.md).
+
+```powershell
+cd rust
+cargo run --release -p bhav-app -- run --list
+cargo run --release -p bhav-app -- run bb_h15_sl65_tp180 exit_80_140
+cargo run --release -p bhav-app -- run exit_80_140 --token <fresh-token>
+```
+
+Token: `--token` or `INDSTOCKS_TOKEN`. On 401/403 the run stops; rerun with a fresh token, cached data is kept. Use `--release`.
+
 ## Quickstart — Web UI
 
 ```powershell

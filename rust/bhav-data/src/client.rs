@@ -155,7 +155,11 @@ impl IndstocksClient {
         let today = chrono::Utc::now()
             .with_timezone(&chrono_tz::Asia::Kolkata)
             .date_naive();
-        let expired_to = end.min(today);
+        // Extend past the run end so the front-month contract expiring after `end` is known.
+        let expired_to = end
+            .checked_add_days(chrono::Days::new(45))
+            .unwrap_or(end)
+            .min(today);
         let mut contracts = Vec::new();
 
         if start <= expired_to {
@@ -401,27 +405,73 @@ impl IndstocksClient {
                 page += 1;
             }
         } else {
-            let body = self
-                .get_json(
-                    "/market/instruments/expired/contracts",
-                    &[
-                        ("underlying".into(), spec.futures_name.into()),
-                        ("segment".into(), "DERIVATIVE".into()),
-                        ("expiry".into(), expiry.to_string()),
-                        ("instrument_type".into(), "OPTIDX".into()),
-                    ],
-                )
-                .await?;
-            let rows = body
-                .get("data")
-                .and_then(Value::as_array)
-                .ok_or(IndstocksError::InvalidOptionCatalogue)?;
-            contracts.extend(parse_option_contracts(
-                rows,
-                expiry,
-                false,
-                if spec.exchange == "BSE" { "BFO" } else { "NFO" },
-            )?);
+            // Try search endpoint first (may have different permissions than expired/contracts)
+            let mut page = 1_u64;
+            loop {
+                let body = self
+                    .get_json(
+                        "/market/instruments/search",
+                        &[
+                            ("underlying".into(), spec.futures_name.into()),
+                            ("segment".into(), "DERIVATIVE".into()),
+                            ("instrument_type".into(), "OPTIDX".into()),
+                            ("expiry".into(), expiry.to_string()),
+                            ("page".into(), page.to_string()),
+                            ("page_size".into(), "100".into()),
+                        ],
+                    )
+                    .await;
+                match body {
+                    Ok(body) => {
+                        let data = body
+                            .get("data")
+                            .ok_or(IndstocksError::InvalidOptionCatalogue)?;
+                        let rows = data
+                            .get("instruments")
+                            .and_then(Value::as_array)
+                            .ok_or(IndstocksError::InvalidOptionCatalogue)?;
+                        let count = data
+                            .get("count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(rows.len() as u64);
+                        contracts.extend(parse_option_contracts(
+                            rows,
+                            expiry,
+                            false,
+                            if spec.exchange == "BSE" { "BFO" } else { "NFO" },
+                        )?);
+                        if rows.is_empty() || page * 100 >= count {
+                            break;
+                        }
+                        page += 1;
+                    }
+                    Err(_) => {
+                        // Fall back to expired/contracts endpoint
+                        let body = self
+                            .get_json(
+                                "/market/instruments/expired/contracts",
+                                &[
+                                    ("underlying".into(), spec.futures_name.into()),
+                                    ("segment".into(), "DERIVATIVE".into()),
+                                    ("expiry".into(), expiry.to_string()),
+                                    ("instrument_type".into(), "OPTIDX".into()),
+                                ],
+                            )
+                            .await?;
+                        let rows = body
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .ok_or(IndstocksError::InvalidOptionCatalogue)?;
+                        contracts.extend(parse_option_contracts(
+                            rows,
+                            expiry,
+                            false,
+                            if spec.exchange == "BSE" { "BFO" } else { "NFO" },
+                        )?);
+                        break;
+                    }
+                }
+            }
         }
         Ok(contracts)
     }
@@ -623,7 +673,17 @@ impl IndstocksClient {
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(2 * (1 << attempt));
+                    let delay = Duration::from_secs(retry_after);
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        self.limiter.defer_for(delay).await;
+                    }
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 return Err(IndstocksError::RetriesExhausted {
@@ -679,7 +739,17 @@ impl IndstocksClient {
             }
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 if attempt + 1 < MAX_ATTEMPTS {
-                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(2 * (1 << attempt));
+                    let delay = Duration::from_secs(retry_after);
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        self.limiter.defer_for(delay).await;
+                    }
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 return Err(IndstocksError::RetriesExhausted {

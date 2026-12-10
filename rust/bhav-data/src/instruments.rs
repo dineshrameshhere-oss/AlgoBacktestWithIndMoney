@@ -1,6 +1,10 @@
 //! INDstocks option catalogue and expiry/strike resolution.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use chrono::NaiveDate;
 use thiserror::Error;
@@ -36,12 +40,15 @@ pub enum InstrumentResolverError {
     UnsupportedUnderlying(String),
 }
 
+#[derive(Clone)]
 pub struct InstrumentResolver {
     client: IndstocksClient,
     underlying_key: String,
+    option_prefix: String,
+    cache_root: PathBuf,
     atm_step: i64,
     fallback_offsets: Vec<i64>,
-    expiries: OnceCell<Vec<NaiveDate>>,
+    expiries: Arc<OnceCell<Vec<NaiveDate>>>,
     chains: Arc<RwLock<BTreeMap<NaiveDate, Vec<OptionContract>>>>,
 }
 
@@ -57,9 +64,11 @@ impl InstrumentResolver {
         Ok(Self {
             client,
             atm_step: spec.atm_step as i64,
+            option_prefix: spec.futures_name.to_string(),
+            cache_root: PathBuf::from("cache/indstocks"),
             underlying_key,
             fallback_offsets: vec![1, -1, 2, -2],
-            expiries: OnceCell::new(),
+            expiries: Arc::new(OnceCell::new()),
             chains: Arc::new(RwLock::new(BTreeMap::new())),
         })
     }
@@ -78,6 +87,13 @@ impl InstrumentResolver {
         self.atm_step
     }
 
+    /// Set expiries directly (bypasses API call) - for local expiry calculation
+    pub fn set_expiries(&self, expiries: Vec<NaiveDate>) -> Result<(), InstrumentResolverError> {
+        self.expiries
+            .set(expiries)
+            .map_err(|_| InstrumentResolverError::Data(IndstocksError::InvalidOptionCatalogue))
+    }
+
     pub async fn expiries(&self) -> Result<&[NaiveDate], InstrumentResolverError> {
         let today = chrono::Utc::now()
             .with_timezone(&chrono_tz::Asia::Kolkata)
@@ -91,6 +107,12 @@ impl InstrumentResolver {
         let expiries = self
             .expiries
             .get_or_try_init(|| async {
+                // Cached option contracts define the real expiries; the API is a fallback.
+                let cached =
+                    cache_option_expiries(&self.cache_root, &self.option_prefix, start, end);
+                if !cached.is_empty() {
+                    return Ok(cached);
+                }
                 self.client
                     .option_expiries(&self.underlying_key, start, end)
                     .await
@@ -121,11 +143,18 @@ impl InstrumentResolver {
             return Ok(None);
         }
         if !self.chains.read().await.contains_key(&expiry) {
-            let chain = self
-                .client
-                .option_chain(&self.underlying_key, expiry)
-                .await?;
-            self.chains.write().await.entry(expiry).or_insert(chain);
+            let mut chains = self.chains.write().await;
+            if !chains.contains_key(&expiry) {
+                let cached = cache_option_chain(&self.cache_root, &self.option_prefix, expiry);
+                let chain = if cached.is_empty() {
+                    self.client
+                        .option_chain(&self.underlying_key, expiry)
+                        .await?
+                } else {
+                    cached
+                };
+                chains.insert(expiry, chain);
+            }
         }
         let cache = self.chains.read().await;
         let contracts = cache.get(&expiry).expect("chain inserted");
@@ -138,6 +167,99 @@ impl InstrumentResolver {
             &self.fallback_offsets,
         ))
     }
+}
+
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+/// Parse `instrument=NIFTY25APR0323200CE` into (expiry, strike, type, identifier).
+fn parse_cached_option_name(name: &str, prefix: &str) -> Option<(NaiveDate, i64, String, String)> {
+    let identifier = name.strip_prefix("instrument=")?;
+    let body = identifier.strip_prefix(prefix)?;
+    let option_type = if body.ends_with("CE") {
+        "CE"
+    } else if body.ends_with("PE") {
+        "PE"
+    } else {
+        return None;
+    };
+    let body = &body[..body.len() - 2]; // YY MON DD STRIKE
+    if body.len() < 8 {
+        return None;
+    }
+    let year = 2000 + body.get(0..2)?.parse::<i32>().ok()?;
+    let month_str = body.get(2..5)?;
+    let month = MONTHS.iter().position(|m| *m == month_str)? as u32 + 1;
+    let day = body.get(5..7)?.parse::<u32>().ok()?;
+    let strike = body.get(7..)?.parse::<i64>().ok()?;
+    let expiry = NaiveDate::from_ymd_opt(year, month, day)?;
+    Some((
+        expiry,
+        strike,
+        option_type.to_owned(),
+        identifier.to_owned(),
+    ))
+}
+
+fn cached_option_dir(cache_root: &Path) -> PathBuf {
+    cache_root.join("provider=INDstocks")
+}
+
+/// Expiries that actually have cached option contracts in the range.
+pub fn cache_option_expiries(
+    cache_root: &Path,
+    prefix: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Vec<NaiveDate> {
+    let dir = cached_option_dir(cache_root);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut expiries = BTreeSet::new();
+    for entry in entries.flatten() {
+        if let Some((expiry, _, _, _)) =
+            parse_cached_option_name(&entry.file_name().to_string_lossy(), prefix)
+            && expiry >= start
+            && expiry <= end
+        {
+            expiries.insert(expiry);
+        }
+    }
+    expiries.into_iter().collect()
+}
+
+/// Option chain for one expiry, built from cached contract identifiers.
+pub fn cache_option_chain(
+    cache_root: &Path,
+    prefix: &str,
+    expiry: NaiveDate,
+) -> Vec<OptionContract> {
+    let dir = cached_option_dir(cache_root);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut contracts: Vec<OptionContract> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let (cached_expiry, strike, option_type, identifier) =
+                parse_cached_option_name(&entry.file_name().to_string_lossy(), prefix)?;
+            (cached_expiry == expiry).then_some(OptionContract {
+                identifier,
+                strike,
+                option_type,
+                expiry,
+                live: false,
+            })
+        })
+        .collect();
+    contracts.sort_by(|a, b| {
+        a.strike
+            .cmp(&b.strike)
+            .then(a.option_type.cmp(&b.option_type))
+    });
+    contracts
 }
 
 /// Python-compatible round-to-nearest, ties-to-even ATM strike calculation.
