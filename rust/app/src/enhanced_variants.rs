@@ -668,3 +668,73 @@ pub fn enhanced_bb_futures_variants() -> Vec<crate::VariantSpec> {
         ),
     ]
 }
+/// Loss-cluster rules layered on three BB-futures bases (the 2026-12-10 loss analysis):
+/// p1 = skip entries where volume spike and wide range disagree, p2 = no entries from 14:45,
+/// p3 = one-shot stall exit 5 minutes after entry when the premium is below -10%.
+/// Thresholds are fixed from the analysis, not tuned on these backtests.
+pub fn loss_rule_variants() -> Vec<crate::VariantSpec> {
+    const BASES: [&str; 3] = [
+        "v21_penetration_guard_recycle",
+        "v4_vwap_bands_mean_reversion",
+        "v5_triple_channel_confluence",
+    ];
+    const RULES: [(&str, bool, bool, bool); 4] = [
+        ("p1", true, false, false),
+        ("p2", false, true, false),
+        ("p3", false, false, true),
+        ("p123", true, true, true),
+    ];
+    let all = enhanced_bb_futures_variants();
+    let mut out = Vec::new();
+    for base_name in BASES {
+        let Some(base) = all.iter().find(|spec| spec.name == base_name) else {
+            continue;
+        };
+        for (suffix, p1, p2, p3) in RULES {
+            let mut params = base.params;
+            if p1 {
+                params.vol_range_agree = 1.0;
+            }
+            if p2 {
+                params.entry_end_minute = 884;
+            }
+            if p3 {
+                params.stall_minutes = 5;
+                params.stall_floor = 0.90;
+            }
+            out.push(crate::VariantSpec {
+                name: format!("{base_name}_{suffix}"),
+                params,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod loss_rule_tests {
+    use super::*;
+
+    #[test]
+    fn builds_twelve_presets_with_the_expected_rules() {
+        let specs = loss_rule_variants();
+        assert_eq!(specs.len(), 12);
+        let find = |name: &str| specs.iter().find(|s| s.name == name).unwrap().params;
+        let p1 = find("v21_penetration_guard_recycle_p1");
+        assert!(p1.vol_range_agree > 0.0 && p1.stall_minutes == 0 && p1.entry_end_minute == 900);
+        let p2 = find("v4_vwap_bands_mean_reversion_p2");
+        assert!(p2.entry_end_minute == 884 && p2.vol_range_agree == 0.0 && p2.stall_minutes == 0);
+        let all3 = find("v5_triple_channel_confluence_p123");
+        assert!(all3.vol_range_agree > 0.0 && all3.entry_end_minute == 884);
+        assert!(all3.stall_minutes == 5 && (all3.stall_floor - 0.90).abs() < 1e-12);
+    }
+
+    #[test]
+    fn base_presets_stay_unchanged() {
+        let all = enhanced_bb_futures_variants();
+        let base = all.iter().find(|s| s.name == "v21_penetration_guard_recycle").unwrap();
+        assert_eq!(base.params.vol_range_agree, 0.0);
+        assert_eq!(base.params.stall_minutes, 0);
+        assert_eq!(base.params.entry_end_minute, 900);
+    }
+}

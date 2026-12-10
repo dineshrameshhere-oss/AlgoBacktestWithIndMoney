@@ -216,6 +216,22 @@ pub struct TradetronBbFuturesParams {
     pub fade_max_hold_minutes: i64,
     /// Hard option-premium backstop as a fraction of entry (0.80 = -20%).
     pub fade_premium_stop: f64,
+    /// Volume/range agreement gate (0 disables, >0 enables): skip entries whose signal bar has a
+    /// volume spike without a wide range, or a wide range without a volume spike.
+    #[serde(default)]
+    pub vol_range_agree: f64,
+    /// Volume spike = last 5m volume / volume SMA above this.
+    #[serde(default)]
+    pub vol_range_volume_mult: f64,
+    /// Wide range = signal bar high-low above this many ATRs.
+    #[serde(default)]
+    pub vol_range_atr_mult: f64,
+    /// Stall exit: minutes after entry at which the one-shot check runs (0 disables).
+    #[serde(default)]
+    pub stall_minutes: i64,
+    /// Stall exit fires when the option premium is below entry * this (0.90 = -10%).
+    #[serde(default)]
+    pub stall_floor: f64,
 }
 
 /// Supertrend smoothing family. Tradetron's `ST SMA` is the base; `Atr` is a swap variant.
@@ -280,6 +296,11 @@ impl Default for TradetronBbFuturesParams {
             fade_atr_target_mult: 1.5,
             fade_max_hold_minutes: 60,
             fade_premium_stop: 0.80,
+            vol_range_agree: 0.0,
+            vol_range_volume_mult: 2.0,
+            vol_range_atr_mult: 1.5,
+            stall_minutes: 0,
+            stall_floor: 0.90,
         }
     }
 }
@@ -324,6 +345,8 @@ pub struct TradetronBbFutures {
     st_direction: Option<i8>,
     side: Option<SignalSide>,
     peak: f64,
+    /// True once the one-shot stall check has run for the open position.
+    stall_checked: bool,
     /// Timestamp of the last trailing-peak sample, for the `trailing_peak_minutes` cadence.
     last_peak_sample: Option<DateTime<Utc>>,
     last_exit: Option<DateTime<Utc>>,
@@ -352,6 +375,7 @@ impl TradetronBbFutures {
             st_direction: None,
             side: None,
             peak: 0.0,
+            stall_checked: false,
             last_peak_sample: None,
             last_exit: None,
             fade_stop: None,
@@ -374,6 +398,7 @@ impl TradetronBbFutures {
     ) {
         self.side = None;
         self.peak = 0.0;
+        self.stall_checked = false;
         self.last_peak_sample = None;
         self.last_exit = None;
         self.blocked = blocked;
@@ -478,6 +503,7 @@ impl TradetronBbFutures {
             if self.side.is_none() {
                 self.side = Some(position.side);
                 self.peak = position.entry_price;
+                self.stall_checked = false;
             }
             // The trailing peak is sampled on the configured cadence: 0 = every 1-minute mark,
             // >0 = only on wall-clock minute boundaries that are multiples of that value. The
@@ -497,10 +523,30 @@ impl TradetronBbFutures {
                 self.last_exit = Some(bar.candle.timestamp_utc);
                 return TradetronAction::Exit(reason);
             }
+            // One-shot stall check: a trade still below the floor `stall_minutes` after entry is
+            // cut instead of waiting out the time stop. SL, target and trailing take precedence.
+            if self.params.stall_minutes > 0
+                && !self.stall_checked
+                && (bar.candle.timestamp_utc - position.entry_time).num_minutes()
+                    >= self.params.stall_minutes
+            {
+                self.stall_checked = true;
+                if position.mark_price.is_finite()
+                    && position.mark_price > 0.0
+                    && position.mark_price < position.entry_price * self.params.stall_floor
+                {
+                    self.side = None;
+                    self.peak = 0.0;
+                    self.last_peak_sample = None;
+                    self.last_exit = Some(bar.candle.timestamp_utc);
+                    return TradetronAction::Exit("stall_exit");
+                }
+            }
             return TradetronAction::Hold;
         }
         self.side = None;
         self.peak = 0.0;
+        self.stall_checked = false;
         self.last_peak_sample = None;
         if completed {
             // A fade order that never filled must not leave levels behind.
@@ -636,6 +682,25 @@ impl TradetronBbFutures {
             let last_vol = *volumes.last().unwrap_or(&0) as f64;
             if last_vol <= vol_avg * self.params.volume_filter_mult {
                 return TradetronAction::Hold;
+            }
+        }
+        // Volume/range agreement gate: a volume spike without a wide bar (absorption) or a wide
+        // bar without a volume spike (thin move) both lose; only agreement trades. Uses the same
+        // volume ratio and ATR expressions as the `volume_ratio` / `atr_pct` entry tags.
+        if self.params.vol_range_agree > 0.0 {
+            let volumes: Vec<u64> = self.bars.iter().map(|b| b.volume).collect();
+            let vol_avg = volume_sma(&volumes, self.params.volume_sma_period.max(1))
+                .filter(|average| *average > 0.0);
+            let last = self.bars.last().expect("minimum bars checked");
+            let ratio = vol_avg.map_or(0.0, |average| *volumes.last().unwrap_or(&0) as f64 / average);
+            if let Some(atr_value) = self.atr_sample().map(|fraction| fraction * last.close) {
+                if atr_value > 0.0 {
+                    let spike = ratio > self.params.vol_range_volume_mult;
+                    let wide = (last.high - last.low) / atr_value > self.params.vol_range_atr_mult;
+                    if spike != wide {
+                        return TradetronAction::Hold;
+                    }
+                }
             }
         }
         let close = *closes.last().expect("minimum bars checked");
@@ -1047,6 +1112,135 @@ mod tradetron_tests {
             ..position(100.0)
         };
         assert_eq!(signal.exit_reason(&bar, &timed), Some("time_stop"));
+    }
+
+    fn breakout_fixture(params: TradetronBbFuturesParams) -> TradetronBbFutures {
+        let mut signal = TradetronBbFutures::new(params);
+        signal.bars = vec![
+            FiveMinuteBar {
+                high: 100.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1,
+            };
+            30
+        ];
+        signal.bucket = Some(FiveMinuteBar {
+            high: 120.0,
+            low: 119.0,
+            close: 120.0,
+            volume: 1000,
+        });
+        signal.bucket_start = Some(5);
+        signal.r1 = Some(90.0);
+        signal.s1 = Some(80.0);
+        signal.vix_ok = true;
+        signal
+    }
+
+    #[test]
+    fn vol_range_gate_is_off_by_default() {
+        let mut signal = breakout_fixture(TradetronBbFuturesParams::default());
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::EnterLong);
+    }
+
+    #[test]
+    fn vol_range_gate_skips_volume_spike_on_a_narrow_bar() {
+        // Fixture signal bar: volume ratio ~50x (spike) but range well under 1.5 ATR (narrow).
+        let params = TradetronBbFuturesParams {
+            vol_range_agree: 1.0,
+            ..TradetronBbFuturesParams::default()
+        };
+        let mut signal = breakout_fixture(params);
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::Hold);
+    }
+
+    #[test]
+    fn vol_range_gate_skips_wide_bar_without_volume_spike() {
+        let params = TradetronBbFuturesParams {
+            vol_range_agree: 1.0,
+            vol_range_volume_mult: 1000.0,
+            vol_range_atr_mult: 0.1,
+            ..TradetronBbFuturesParams::default()
+        };
+        let mut signal = breakout_fixture(params);
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::Hold);
+    }
+
+    #[test]
+    fn vol_range_gate_trades_when_volume_and_range_agree() {
+        let params = TradetronBbFuturesParams {
+            vol_range_agree: 1.0,
+            vol_range_atr_mult: 0.1,
+            ..TradetronBbFuturesParams::default()
+        };
+        let mut signal = breakout_fixture(params);
+        let action = signal.on_bar(&strategy_bar(30, 121.0, 119.5, 120.5), None);
+        assert_eq!(action, TradetronAction::EnterLong);
+    }
+
+    fn stall_step(
+        signal: &mut TradetronBbFutures,
+        minutes_since_entry: i64,
+        mark: f64,
+    ) -> TradetronAction {
+        let bar = strategy_bar(10, 100.0, 100.0, 100.0);
+        let position = TradetronPositionView {
+            side: SignalSide::Long,
+            entry_price: 100.0,
+            mark_price: mark,
+            entry_time: bar.candle.timestamp_utc - chrono::Duration::minutes(minutes_since_entry),
+        };
+        signal.on_bar(&bar, Some(position))
+    }
+
+    fn stall_params() -> TradetronBbFuturesParams {
+        TradetronBbFuturesParams {
+            stall_minutes: 5,
+            stall_floor: 0.90,
+            ..TradetronBbFuturesParams::default()
+        }
+    }
+
+    #[test]
+    fn stall_exit_waits_for_the_configured_minutes() {
+        let mut signal = TradetronBbFutures::new(stall_params());
+        assert_eq!(stall_step(&mut signal, 4, 89.0), TradetronAction::Hold);
+    }
+
+    #[test]
+    fn stall_exit_cuts_a_trade_below_the_floor_at_the_configured_minute() {
+        let mut signal = TradetronBbFutures::new(stall_params());
+        assert_eq!(
+            stall_step(&mut signal, 5, 89.0),
+            TradetronAction::Exit("stall_exit")
+        );
+    }
+
+    #[test]
+    fn stall_exit_is_one_shot() {
+        let mut signal = TradetronBbFutures::new(stall_params());
+        assert_eq!(stall_step(&mut signal, 5, 95.0), TradetronAction::Hold);
+        // Later drop below the floor (above the 15% stop) must not trigger the stall exit.
+        assert_eq!(stall_step(&mut signal, 6, 88.0), TradetronAction::Hold);
+    }
+
+    #[test]
+    fn stall_exit_is_off_by_default() {
+        let mut signal = TradetronBbFutures::new(TradetronBbFuturesParams::default());
+        assert_eq!(stall_step(&mut signal, 5, 89.0), TradetronAction::Hold);
+    }
+
+    #[test]
+    fn stall_exit_yields_to_the_stop_loss() {
+        let mut signal = TradetronBbFutures::new(stall_params());
+        assert_eq!(
+            stall_step(&mut signal, 5, 80.0),
+            TradetronAction::Exit("stop_loss")
+        );
     }
 
     fn fade_fixture(params: TradetronBbFuturesParams) -> TradetronBbFutures {
