@@ -5290,6 +5290,19 @@ fn classic_variants() -> Vec<(&'static str, VolumeStructureParams)> {
             p.vix_regime_max = 15.0;
             p
         }),
+        // Tradetron-faithful twin of vix_low_obv: no trailing stop, no re-entry cooldown
+        // (the Tradetron spec cannot express either). Isolates what the port changes.
+        ("vix_low_obv_tt", {
+            let mut p = base();
+            p.mode = EntryMode::ObvBreakout;
+            p.max_hold_minutes = 15;
+            p.option_sl_mult = 0.65; p.option_tp_mult = 1.80;
+            p.trailing_trigger_r = 99.0; p.trailing_step_pct = 0.08;
+            p.reentry_cooldown_minutes = 0;
+            p.vix_ratio_cap = 1.05;
+            p.vix_regime_max = 15.0;
+            p
+        }),
         // VIX >= 15 : high-vol regime. CVD-divergence order flow, wider trail to ride the
         // larger swings, looser spike cap (elevated VIX is normal here).
         ("vix_high_delta", {
